@@ -779,6 +779,41 @@ class PolicyTests(Fixture):
             self.assert_blocked("enable user namespaces")
         self.assertEqual(self.downloads, 0)
 
+    def test_doctor_probes_the_pool_not_the_default_temporary_directory(self):
+        # In a container the default temporary directory is the container's own overlay, which
+        # cannot hold an overlay's upper, while the pool is on a volume that can (and conversely).
+        pool = self.root / "elsewhere" / "pool"
+        env = {"TAUCETI_SHARED_MATHLIB_ROOT": str(pool)}
+        with (
+            patch.object(s.platform, "system", return_value="Linux"),
+            patch.object(s.shutil, "which", return_value="/usr/bin/bwrap"),
+            patch.object(s, "capability", return_value=(True, "works")) as probe,
+        ):
+            self.assertEqual(s.pool_capability(env), (True, "works"))
+        probe.assert_called_once_with(pool)
+        self.assertTrue(pool.is_dir())
+        blocker = self.root / "file"
+        blocker.write_text("")
+        with (
+            patch.object(s.platform, "system", return_value="Linux"),
+            patch.object(s.shutil, "which", return_value="/usr/bin/bwrap"),
+            patch.object(s, "capability", side_effect=AssertionError("probed without a pool")),
+        ):
+            ok, reason = s.pool_capability({"TAUCETI_SHARED_MATHLIB_ROOT": str(blocker / "pool")})
+        self.assertFalse(ok)
+        self.assertIn("cannot create the shared Mathlib pool", reason)
+        # Without bubblewrap, or off Linux, the existing reason is reported and nothing is created.
+        missing = self.root / "untouched"
+        with (
+            patch.object(s.shutil, "which", return_value=None),
+            patch.object(s, "capability", return_value=(False, "install bubblewrap")) as probe,
+        ):
+            self.assertEqual(
+                s.pool_capability({"TAUCETI_SHARED_MATHLIB_ROOT": str(missing)}), (False, "install bubblewrap")
+            )
+        probe.assert_called_once_with()
+        self.assertFalse(missing.exists())
+
 
 class ViewTests(Fixture):
     def setUp(self):
@@ -1008,6 +1043,28 @@ class ViewTests(Fixture):
         with s.key_lock(self.P, key, nonblocking=True):
             pass
         self.assertEqual(self.downloads, 0)
+
+    def test_eviction_during_verification_does_not_latch_integrity_stop(self):
+        key, spec, entry, *_ = self.published()
+        real_inventory = s.inventory
+
+        def evicted_mid_walk(build):
+            s._hide(self.P, key, entry)  # what _retire does before it waits for readers' leases
+            return real_inventory(build)
+
+        with patch.object(s, "inventory", side_effect=evicted_mid_walk):
+            with self.assertRaisesRegex(s.Unavailable, "evicted while it was being verified") as raised:
+                s.ready_entry(entry, key, spec)
+        self.assertNotIsInstance(raised.exception, s.IntegrityFailure)
+        self.assertFalse((self.pool / "safety-stop.json").exists())
+
+    def test_damaged_entry_still_latches_integrity_failure(self):
+        key, spec, entry, *_ = self.published()
+        victim = next(p for p in (entry / "build").rglob("*") if p.is_file())
+        os.chmod(victim.parent, 0o755)
+        victim.unlink()
+        with self.assertRaisesRegex(s.IntegrityFailure, "snapshot integrity failure"):
+            s.ready_entry(entry, key, spec)
 
     def test_mount_setup_failure_does_not_latch_integrity_stop(self):
         real_run = subprocess.run
@@ -1450,6 +1507,24 @@ class VersionCapTests(unittest.TestCase):
         s.set_round_purpose(repo)
         self.assertEqual(s._purpose(repo), {})
 
+    def test_rebase_round_on_an_automatic_bump_keeps_the_bumps_mathlib(self):
+        # Merging main into a bump keeps the bump's pin, so main's Mathlib would leave lake-guard
+        # refusing every build of the merged tree.
+        repo = self.repo_with_main("c" * 40)
+        self.manifest(repo, "b" * 40)  # the bump's newer pin, not in main's history
+        branch_manifest = (repo / "lake-manifest.json").read_bytes()
+        self.addCleanup(s.set_round_purpose, None)
+        s.set_round_purpose(repo, rebase=True, bump=True)
+        with s.rebase_target(repo, {"TAUCETI_SHARED_MATHLIB_ROOT": str(self.pool)}) as restore:
+            self.assertEqual((repo / "lake-manifest.json").read_bytes(), branch_manifest)
+            self.assertEqual((repo / "lean-toolchain").read_text(), "old-toolchain\n")
+            self.assertFalse((repo / "lakefile.toml").exists())
+            restore()
+        s.set_round_purpose(repo, rebase=True)
+        with s.rebase_target(repo, {"TAUCETI_SHARED_MATHLIB_ROOT": str(self.pool)}):
+            self.assertEqual(s._manifest_pin((repo / "lake-manifest.json").read_text()), "c" * 40)
+        self.assertEqual((repo / "lake-manifest.json").read_bytes(), branch_manifest)
+
     def test_repair_round_moves_to_mains_mathlib_only_when_its_pin_is_refused(self):
         main_pin = "c" * 40
         repo = self.repo_with_main(main_pin)
@@ -1577,6 +1652,46 @@ class VersionCapTests(unittest.TestCase):
         newer = self.entry("k-b", "2" * 40, age=10)
         s.enforce_version_cap(self.P, "3" * 40, {"1" * 40, "2" * 40}, {})
         self.assertFalse(older.exists())
+        self.assertTrue(newer.exists())
+
+    def bump_pin(self, revision, age=0):
+        (self.pool / "bump-pins").mkdir(parents=True, exist_ok=True)
+        pin = self.pool / "bump-pins" / revision
+        pin.touch()
+        os.utime(pin, (time.time() - age,) * 2)
+
+    def test_the_newest_bump_pin_has_a_slot_of_its_own(self):
+        # After a bump lands: previous pin (unrebased PRs), current main, and the next bump PR.
+        previous, current, bump = "1" * 40, "2" * 40, "3" * 40
+        self.bump_pin(bump)
+        bump_entry = self.entry("k-bump", bump, age=900)  # least recently used of the three
+        previous_entry = self.entry("k-previous", previous, age=600)
+        current_entry = self.entry("k-current", current, age=10)
+        allowed = {previous, current, bump}
+        s.enforce_version_cap(self.P, previous, allowed, {})  # a round on the previous pin
+        s.enforce_version_cap(self.P, current, allowed, {})  # a round on main
+        self.assertTrue(all(e.exists() for e in (bump_entry, previous_entry, current_entry)))
+        s.enforce_version_cap(self.P, bump, allowed, {})  # the bump round itself
+        self.assertTrue(all(e.exists() for e in (bump_entry, previous_entry, current_entry)))
+        fourth = "4" * 40  # anything else still evicts the oldest counted version, never the bump
+        s.enforce_version_cap(self.P, fourth, allowed | {fourth}, {})
+        self.assertFalse(previous_entry.exists())
+        self.assertTrue(bump_entry.exists() and current_entry.exists())
+
+    def test_only_the_newest_recent_bump_pin_is_outside_the_cap(self):
+        older_bump, newer_bump, current = "1" * 40, "3" * 40, "2" * 40
+        self.bump_pin(older_bump, age=3600)
+        self.bump_pin(newer_bump)
+        self.bump_pin("5" * 40, age=s.BUMP_PIN_SECONDS + 1)  # expired: no slot
+        self.assertEqual(s._bump_slot(self.pool), newer_bump)
+        older = self.entry("k-older", older_bump, age=900)
+        newer = self.entry("k-newer", newer_bump, age=900)
+        self.entry("k-current", current, age=10)
+        s.enforce_version_cap(self.P, current, {older_bump, newer_bump, current}, {})
+        self.assertTrue(newer.exists())
+        self.assertTrue(older.exists())  # two counted versions: within the cap
+        s.enforce_version_cap(self.P, "4" * 40, {older_bump, newer_bump, current, "4" * 40}, {})
+        self.assertFalse(older.exists())  # a superseded bump pin is ranked like any version
         self.assertTrue(newer.exists())
 
     def test_old_layout_builds_are_evicted_before_any_current_version(self):

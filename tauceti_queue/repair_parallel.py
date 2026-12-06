@@ -60,9 +60,11 @@ from tauceti_queue import (
     repair,
     repair_audit,
     repair_context,
+    repair_lean_budget,
     repair_publish,
     repair_sandbox,
     repair_stream,
+    repair_stream_publish,
     repair_tools,
 )
 from tauceti_queue.repair import ChainCommit, PromptContext, git
@@ -72,7 +74,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 GROUP_HEADING = "## Your part of the repair"
 API_KEY_ENV = "TAUCETI_QUEUE_GROUP_API_KEY"  # the api provider's key, handed to the child in its environment only
 FIXUP_SUBJECT = re.compile(r"^(fixup|squash)! (.+)$")
-IMPORT_LINE = re.compile(r"^\s*import\s+([A-Za-z_][\w'.]*)", re.M)
+# Lean's import command: `public`? `meta`? `import` `all`? Module (Lean.Parser.Module).
+IMPORT_LINE = re.compile(r"^[ \t]*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([A-Za-z_][\w'.]*)", re.M)
 # Agent statuses that mean the provider, not the group, is the problem; with no group repaired they
 # release the task under the same name (``repair_task.RELEASED_AGENT_STATUSES``).
 PROVIDER_STATUSES = ("inference_unavailable", "artifacts_unavailable", "agent_launch_failed")
@@ -436,7 +439,8 @@ def group_prompt(context: PromptContext, group: Group, chain: list[ChainCommit],
         "its exit status. Do not run `lake build` directly, and do not run `lake exe cache get` or `lake cache get`. "
         "The whole-library build is the worker's; do not run it here. "
         f"Shell commands have a {repair._hours_text(context.shell_limit)} limit, and if one times out, rerun the same "
-        "command in the same checkout, completed modules are kept.",
+        "command in the same checkout, completed modules are kept. "
+        + repair.command_limit_sentence(context.command_limit, f"`python3 {tools}/{repair_tools.BUILD_FILE}`"),
         "",
         repair.HARD_RULES,
         "",
@@ -810,12 +814,15 @@ def repair_groups(
         if ownership is not None and hasattr(ownership, "members"):
             repair_context.write_files(ownership, path)
         repair_tools.write_build_script(path / repair_tools.TOOLS_DIR, lock=lock)
+        from tauceti_queue.repair_task import heavy_check_priority
+
         repair_audit.write_settings(
             path,
             base=base,
             tools_root=cfg.root / repair_audit.TOOLS_DIR,
             lake=tuple(cfg.lake),
             policy_commit=task.extra.get("policy_commit"),
+            priority=heavy_check_priority(task),
         )
         group.worktree = str(path)
         return path
@@ -839,12 +846,13 @@ def repair_groups(
             "state_dir": str(group_dir),
             "result": str(result_path),
             "label": group.name,
-            "env_lake": env_lake,
+            # The task's share of the host-wide Lean job budget (``repair_lean_budget.child_env``).
+            "env_lake": repair_lean_budget.child_env(env_lake) if env_lake is not None else None,
             "providers": list(providers),
         }
         job_path = group_dir / "job.json"
         job_path.write_text(json.dumps(job, default=str))
-        env = dict(os.environ)
+        env = repair_lean_budget.child_env(dict(os.environ))
         if cfg.api_key:
             env[API_KEY_ENV] = cfg.api_key
         cancelled, returncode = run_child(
@@ -929,17 +937,25 @@ def repair_groups(
                         group.status, group.detail = "fixups_not_applied", "the folded chain did not validate"
                 record["groups"] = [group.summary() for group in groups]
             elif not cancel.is_set():
-                # CI's offline bwrap sandbox, as every build the worker runs (``repair_sandbox``).
-                build = repair.run_logged(
-                    repair_sandbox.sandboxed_lake(
-                        [*cfg.lake, "build", *repair_publish.build_flags(worktree)], worktree, env_lake
-                    ),
-                    worktree,
-                    logdir / "verify-build.log",
-                    env_lake,
-                    cfg.build_timeout,
-                )
+                # CI's offline bwrap sandbox, as every build the worker runs (``repair_sandbox``), uploading
+                # each module's archive as the build writes it (``repair_stream_publish``).
+                stream = repair_stream_publish.start_for(worktree, env_lake, logdir)
+                try:
+                    build = repair.run_logged(
+                        repair_sandbox.sandboxed_lake(
+                            [*cfg.lake, "build", *repair_publish.build_flags(worktree)], worktree, env_lake
+                        ),
+                        worktree,
+                        logdir / "verify-build.log",
+                        env_lake,
+                        cfg.build_timeout,
+                    )
+                finally:
+                    if stream is not None:
+                        record["stream_publication"] = stream.stop()
                 if build["rc"] == 0 and getattr(cfg, "worker_audits", False) and task.kind == "repair":
+                    from tauceti_queue.repair_task import heavy_check_priority
+
                     # Staging's audits and lints over the green build, still under the lock.
                     checks = repair_audit.check(
                         worktree,
@@ -950,6 +966,7 @@ def repair_groups(
                         lake=tuple(cfg.lake),
                         timeout=cfg.build_timeout,
                         cancel=cancel,
+                        priority=heavy_check_priority(task),
                     )
                     record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
                     check_findings = checks["diagnostics"]

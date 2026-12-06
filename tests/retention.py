@@ -212,6 +212,152 @@ class Retention(unittest.TestCase):
         retention.recycle(self.cfg, now=self.clock + 30)
         self.assertTrue(private.exists())
 
+    def lake_store(self, size=64 * 1024):
+        """A young generation whose private Lake store holds one file of its own."""
+        atomic_json(self.state / "cache-generation.json", dict(started_at=self.clock))
+        own = self.state / "home/.cache/lake/artifacts/0123456789abcdef.olean"
+        own.parent.mkdir(parents=True, exist_ok=True)
+        own.write_bytes(b"x" * size)
+        return own
+
+    def cap(self, gib):
+        atomic_json(self.root / "managed" / retention.LAKE_STORE_POLICY, dict(cap_gib=gib))
+
+    def test_lake_store_past_the_host_cap_is_cleared_keeping_the_build_tree(self):
+        build = self.cache()
+        own = self.lake_store()
+        self.cap(16 * 1024 / retention.GIB)  # 16 KiB
+        retention.recycle(self.cfg, now=self.clock + 10)
+        self.assertFalse(own.exists())
+        self.assertFalse((self.state / "home/.cache/lake").exists())
+        self.assertTrue(build.exists())  # The warm build tree is not this cap's business.
+        marker = read_json(self.state / retention.LAKE_STORE_MARKER)
+        self.assertEqual(marker["verdict"], "over")
+        self.assertEqual(marker["checked_at"], self.clock + 10)
+        # The generation is unchanged: only the store was over its cap.
+        self.assertEqual(read_json(self.state / "cache-generation.json")["started_at"], self.clock)
+
+    def test_lake_store_without_a_cap_or_under_it_is_kept(self):
+        own = self.lake_store()
+        for policy in (
+            None,
+            {"cap_gib": 0},
+            {"cap_gib": "off"},
+            {"cap_gib": "many"},
+            {"cap_gib": True},
+            {"cap_gib": 1},
+        ):
+            with self.subTest(policy=policy):
+                path = self.root / "managed" / retention.LAKE_STORE_POLICY
+                path.unlink(missing_ok=True)
+                (self.state / retention.LAKE_STORE_MARKER).unlink(missing_ok=True)
+                if policy is not None:
+                    atomic_json(path, policy)
+                retention.recycle(self.cfg, now=self.clock + 10)
+                self.assertTrue(own.exists())
+        self.assertEqual(read_json(self.state / retention.LAKE_STORE_MARKER)["verdict"], "under")
+
+    def test_environment_cap_overrides_the_host_file(self):
+        own = self.lake_store()
+        self.cap(16 * 1024 / retention.GIB)
+        with patch.dict(os.environ, {"TAUCETI_LAKE_STORE_CAP_GIB": "off"}):
+            retention.recycle(self.cfg, now=self.clock + 10)
+        self.assertTrue(own.exists())
+        self.cap(1)
+        with patch.dict(os.environ, {"TAUCETI_LAKE_STORE_CAP_GIB": str(16 * 1024 / retention.GIB)}):
+            retention.recycle(self.cfg, now=self.clock + 10)
+        self.assertFalse(own.exists())
+
+    def test_lake_store_links_into_shared_stores_do_not_count_against_the_cap(self):
+        own = self.lake_store()
+        pool = self.root / "build-cache/canonical-v1/objects/fedcba9876543210.olean"
+        pool.parent.mkdir(parents=True)
+        pool.write_bytes(b"y" * (256 * 1024))
+        linked = own.with_name(pool.name)
+        os.link(pool, linked)
+        # Two names inside the store for one inode: what deleting the store frees, so it counts.
+        inner = own.with_name("aaaaaaaaaaaaaaaa.ilean")
+        os.link(own, inner)
+        own.unlink()
+        own.write_bytes(b"z" * 1024)
+        os.link(inner, own.with_name("bbbbbbbbbbbbbbbb.ilean"))
+        measured, verdict = retention.private_bytes(
+            self.state / "home/.cache/lake", limit=10 * retention.GIB, deadline=time.monotonic() + 60
+        )
+        self.assertEqual(verdict, "under")
+        self.assertGreaterEqual(measured, 64 * 1024 + 1024)
+        self.assertLess(measured, 256 * 1024)
+        self.cap(128 * 1024 / retention.GIB)  # Below the pool file, above what the store alone holds.
+        retention.recycle(self.cfg, now=self.clock + 10)
+        self.assertTrue(linked.exists())
+        self.assertTrue(pool.exists())
+
+    def test_lake_store_is_measured_at_most_every_check_interval(self):
+        own = self.lake_store()
+        self.cap(1)
+        retention.recycle(self.cfg, now=self.clock + 10)
+        self.cap(16 * 1024 / retention.GIB)
+        retention.recycle(self.cfg, now=self.clock + 10 + retention.LAKE_STORE_CHECK_SECONDS - 1)
+        self.assertTrue(own.exists())  # Measured under the old cap moments ago.
+        retention.recycle(self.cfg, now=self.clock + 10 + retention.LAKE_STORE_CHECK_SECONDS)
+        self.assertFalse(own.exists())
+
+    def test_lake_store_walk_past_its_deadline_decides_nothing(self):
+        self.lake_store()
+        measured, verdict = retention.private_bytes(
+            self.state / "home/.cache/lake", limit=1, deadline=time.monotonic() - 1
+        )
+        self.assertEqual((measured, verdict), (0, "unknown"))
+        self.cap(16 * 1024 / retention.GIB)
+        with patch.object(retention, "LAKE_STORE_WALK_SECONDS", -1):
+            retention.recycle(self.cfg, now=self.clock + 10)
+        self.assertTrue((self.state / "home/.cache/lake").exists())
+        self.assertEqual(read_json(self.state / retention.LAKE_STORE_MARKER)["verdict"], "unknown")
+
+    def test_lake_store_walk_checks_its_deadline_inside_a_flat_directory(self):
+        store = self.state / "home/.cache/lake/artifacts"
+        store.mkdir(parents=True)
+        for index in range(3000):
+            (store / f"{index:016x}.olean").write_bytes(b"x")
+        # 100 s per clock read: both directories start in time, only a check inside one can stop it.
+        ticks = iter(range(0, 10**8, 100))
+        with patch.object(retention.time, "monotonic", side_effect=lambda: next(ticks)):
+            measured, verdict = retention.private_bytes(store.parent, limit=10 * retention.GIB, deadline=150)
+        self.assertEqual(verdict, "unknown")
+
+    def test_sparse_files_count_their_allocated_bytes_not_their_length(self):
+        store = self.state / "home/.cache/lake/artifacts"
+        store.mkdir(parents=True)
+        sparse = store / "0123456789abcdef.olean"
+        with sparse.open("wb") as stream:
+            stream.truncate(64 * 1024**2)
+        if sparse.stat().st_blocks:
+            self.skipTest("this filesystem allocates blocks for an unwritten file")
+        measured, verdict = retention.private_bytes(store.parent, limit=1024, deadline=time.monotonic() + 60)
+        self.assertEqual((measured, verdict), (0, "under"))
+
+    def test_isolated_standalone_worker_reads_the_login_users_policy(self):
+        import pwd
+
+        login = self.root / "login-home"
+        with (
+            patch.dict(os.environ, {"HOME": str(self.root / "isolated")}),
+            patch.object(retention.sys, "platform", "linux"),
+            patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(login))),
+        ):
+            os.environ.pop("TAUCETI_WORKERS_STATE_DIR", None)
+            os.environ.pop("XDG_STATE_HOME", None)
+            atomic_json(login / ".local/state/tauceti/workers" / retention.LAKE_STORE_POLICY, dict(cap_gib=3))
+            self.assertEqual(retention.lake_store_cap({}), 3 * retention.GIB)
+
+    def test_dry_run_reports_an_over_cap_store_without_clearing_it(self):
+        own = self.lake_store()
+        self.cap(16 * 1024 / retention.GIB)
+        report = retention.recycle(self.cfg, now=self.clock + 10, dry=True)
+        self.assertTrue(own.exists())
+        self.assertFalse((self.state / retention.LAKE_STORE_MARKER).exists())
+        self.assertIn(str(self.state / "home/.cache/lake"), report["removed"])
+
     def test_critical_space_recovers_independently_and_through_hysteresis(self):
         self.clock = time.time()
         cache = self.cache()
@@ -788,6 +934,173 @@ class Retention(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertFalse((self.cfg.state / "recovery-cleanup").exists())
 
+    def test_review_scratch_collection_takes_one_process_inventory(self):
+        other = SimpleNamespace(state=self.cfg.state.parent / "other-worker")
+        stopped = live_use.process_owner() | dict(pid=99999999)
+        for cfg, name in ((self.cfg, "review-a"), (self.cfg, "review-busy"), (other, "review-b"), (other, "review-c")):
+            (cfg.state / "review-work" / name).mkdir(parents=True)
+            atomic_json(cfg.state / "review-work" / name / "owner.json", dict(process=stopped))
+        live = self.cfg.state / "review-work/review-live"
+        live.mkdir()
+        atomic_json(live / "owner.json", dict(process=live_use.process_owner()))
+        busy = str((self.cfg.state / "review-work/review-busy").resolve())
+        inventory = [("4242", None, "4242", [busy + "/Input.lean"])]
+        with patch.object(live_use, "process_references", return_value=inventory) as scan:
+            retention.collect_review_scratches([self.cfg, other], retention.fresh_report())
+        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(
+            sorted(p.name for p in (self.cfg.state / "review-work").iterdir()), ["review-busy", "review-live"]
+        )
+        self.assertEqual(list((other.state / "review-work").iterdir()), [])
+        # No deletion candidate, no inventory at all.
+        with patch.object(live_use, "process_references", return_value=inventory) as scan:
+            retention.collect_review_scratches([other], retention.fresh_report())
+        scan.assert_not_called()
+        # An unavailable inventory protects every candidate.
+        with patch.object(live_use, "process_references", return_value=None):
+            retention.collect_review_scratch(self.cfg, retention.fresh_report())
+        self.assertTrue((self.cfg.state / "review-work/review-busy").exists())
+
+    def _legacy_review(self, name, *, age_days=22.0, context=None, receipt=None, owner=None):
+        """A review directory as engines before durable publication left it: a plan and no record."""
+        work = self.cfg.state / "review-work" / name
+        for input_name in retention.REVIEW_INPUTS:
+            (work / input_name / "Sub").mkdir(parents=True)
+            (work / input_name / "Sub/Input.lean").write_text("disposable input")
+        (work / "threads").mkdir()
+        (work / "threads/proof-quality.md").write_text("rendered finding")
+        atomic_json(work / "owner.json", owner or dict(finished=True))
+        atomic_json(work / "post_plan.json", dict(head_sha="a" * 40, review_changed=True, threads=[]))
+        if context is not None:
+            atomic_json(work / "review-context.json", context)
+        if receipt is not None:
+            atomic_json(work / "publication.json", receipt)
+        stamp = time.time() - age_days * 86400
+        for path in (work / "owner.json", work / "post_plan.json"):
+            os.utime(path, (stamp, stamp))
+        return work
+
+    def assert_trimmed(self, work, trimmed=True):
+        for input_name in retention.REVIEW_INPUTS:
+            self.assertEqual((work / input_name).exists(), not trimmed, f"{work.name}/{input_name}")
+        # The rendered output always stays.
+        self.assertTrue((work / "post_plan.json").is_file())
+        self.assertEqual((work / "threads/proof-quality.md").read_text(), "rendered finding")
+
+    def test_unreconcilable_review_inputs_are_trimmed_only_by_the_cleanup_command(self):
+        legacy = self._legacy_review("review-legacy")
+        recent = self._legacy_review("review-recent", age_days=2)
+        context = self._legacy_review("review-context", context=dict(pr=7, head="a" * 40, lifecycle=2))
+        prepared = self._legacy_review("review-prepared", receipt=dict(state="prepared"))
+        running = self._legacy_review("review-running", owner=dict(process=live_use.process_owner()))
+        crashed = self._legacy_review(
+            "review-crashed", owner=dict(process=live_use.process_owner() | dict(pid=99999999))
+        )
+        # A round's own collection never touches rendered output, however old.
+        report = retention.fresh_report()
+        retention.collect_review_scratch(self.cfg, report)
+        self.assert_trimmed(legacy, False)
+        self.assertIn(f"{legacy}: rendered review output awaits reconciliation", report["protected"])
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], report, trim=retention.ReviewTrim(8))
+        self.assert_trimmed(legacy)
+        self.assertEqual(report["abandoned_review_work"], 1)
+        # Recently touched, recoverable (a context or a receipt), running, or never finished: kept.
+        for kept in (recent, context, prepared, running, crashed):
+            self.assert_trimmed(kept, False)
+        # A trimmed directory is not trimmed again.
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], report, trim=retention.ReviewTrim(8))
+        self.assertNotIn("abandoned_review_work", report)
+        self.assertTrue(legacy.is_dir())
+
+    def test_an_interrupted_trim_is_finished(self):
+        legacy = self._legacy_review("review-legacy")
+        os.rename(legacy / "mathlib", legacy / "mathlib.retention-deleting")
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], retention.fresh_report(), trim=retention.ReviewTrim(8))
+        self.assertFalse((legacy / "mathlib.retention-deleting").exists())
+        self.assert_trimmed(legacy)
+
+    def test_a_failed_trim_is_not_counted(self):
+        legacy = self._legacy_review("review-legacy")
+        report = retention.fresh_report()
+        with (
+            patch.object(live_use, "process_references", return_value=[]),
+            patch.object(shared_mathlib, "remove_tree", side_effect=OSError("busy")),
+        ):
+            retention.collect_review_scratches([self.cfg], report, trim=retention.ReviewTrim(8))
+        self.assertTrue((legacy / "mathlib.retention-deleting").exists())
+        self.assertNotIn("abandoned_review_work", report)
+        self.assertTrue(report["errors"])
+
+    def test_unreconcilable_review_inputs_referenced_by_a_process_are_kept(self):
+        legacy = self._legacy_review("review-legacy")
+        inventory = [("4242", None, "4242", [str(legacy / "mathlib/Sub/Input.lean")])]
+        report = retention.fresh_report()
+        with patch.object(live_use, "process_references", return_value=inventory):
+            retention.collect_review_scratches([self.cfg], report, trim=retention.ReviewTrim(8))
+        self.assert_trimmed(legacy, False)
+        self.assertNotIn("abandoned_review_work", report)
+
+    def test_unreconcilable_review_inputs_go_a_few_per_command_oldest_first(self):
+        works = [self._legacy_review(f"review-{age}", age_days=age) for age in (30, 10, 20)]
+        ordinary = self.cfg.state / "review-work/review-ordinary"
+        ordinary.mkdir()
+        atomic_json(ordinary / "owner.json", dict(finished=True))
+        report = retention.fresh_report()
+        trim = retention.ReviewTrim(2)
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], report, trim=trim)
+        self.assertFalse(ordinary.exists(), "ordinary scratch is not limited")
+        for work, trimmed in zip(works, (True, False, True), strict=True):
+            self.assert_trimmed(work, trimmed)
+        self.assertEqual(report["abandoned_review_work"], 2)
+        self.assertIn(f"{works[1]}: unreconcilable review inputs, deferred to a later run", report["protected"])
+        # The allowance is the command's: a second root swept by the same command gets nothing.
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], retention.fresh_report(), trim=trim)
+        self.assert_trimmed(works[1], False)
+        # The time slice and the run's deadline also end trimming.
+        for kwargs in (
+            dict(trim=retention.ReviewTrim(2, seconds=-1.0)),
+            dict(trim=retention.ReviewTrim(2), deadline=0),
+        ):
+            with patch.object(live_use, "process_references", return_value=[]):
+                retention.collect_review_scratches([self.cfg], retention.fresh_report(), **kwargs)
+            self.assert_trimmed(works[1], False)
+        with patch.object(live_use, "process_references", return_value=[]):
+            retention.collect_review_scratches([self.cfg], retention.fresh_report(), trim=retention.ReviewTrim(2))
+        self.assert_trimmed(works[1])
+
+    def test_abandoned_review_limit(self):
+        self.assertEqual(retention.abandoned_review_limit({}), retention.ABANDONED_REVIEW_PER_RUN)
+        self.assertEqual(retention.abandoned_review_limit({"TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN": "0"}), 0)
+        self.assertEqual(retention.abandoned_review_limit({"TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN": "3"}), 3)
+        for bad in ("-1", "many"):
+            self.assertEqual(
+                retention.abandoned_review_limit({"TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN": bad}),
+                retention.ABANDONED_REVIEW_PER_RUN,
+            )
+        self.assertIn("TAUCETI_ABANDONED_REVIEW_WORK_PER_RUN", retention.COLLECTOR_ENV)
+
+    def test_review_scratch_inventory_postdates_selection_and_expires(self):
+        with patch.object(live_use, "process_references", side_effect=[[], [], []]) as scan:
+            references = retention.ProcessReferences(max_age=30)
+            with patch.object(retention.time, "monotonic", return_value=100):
+                references.users(self.cfg.state)
+            self.assertEqual(scan.call_count, 1)
+            # An inventory taken at or before the directory was selected is not evidence for it.
+            with patch.object(retention.time, "monotonic", return_value=110):
+                references.users(self.cfg.state, after=105)
+                references.users(self.cfg.state, after=105)
+            self.assertEqual(scan.call_count, 2)
+            with patch.object(retention.time, "monotonic", return_value=200):
+                references.users(self.cfg.state)
+            self.assertEqual(scan.call_count, 3)
+
     def test_requests_preserve_new_demand_while_debouncing_service_start(self):
         directory = activity.root()
         atomic_json(directory / "cleanup-service.json", dict(installed=True))
@@ -1247,7 +1560,15 @@ print('{"result":"kept on protocol stdout"}', flush=True)
         argv, kwargs = popen.call_args.args[0], popen.call_args.kwargs
         self.assertEqual(
             argv[-7:],
-            ["tauceti_worker", "cleanup", "--all-data-roots", "--max-seconds", "900", "--fallback-marker", str(marker)],
+            [
+                "tauceti_worker",
+                "cleanup",
+                "--all-data-roots",
+                "--max-seconds",
+                str(retention.TIMER_SECONDS),
+                "--fallback-marker",
+                str(marker),
+            ],
         )
         if shutil.which("nice"):
             self.assertEqual(argv[:3], ["nice", "-n", "10"])
@@ -1346,15 +1667,15 @@ print('{"result":"kept on protocol stdout"}', flush=True)
             pass
 
         class Process:
-            def __init__(self, uid, files=(), denied=False, exe="/opt/bin/python3"):
-                self.uid, self.files, self.denied, self.executable = uid, files, denied, exe
+            def __init__(self, uid, files=(), denied=False, exe="/opt/bin/python3", error=Denied):
+                self.uid, self.files, self.denied, self.executable, self.error = uid, files, denied, exe, error
 
             def uids(self):
                 return SimpleNamespace(real=self.uid)
 
             def open_files(self):
                 if self.denied:
-                    raise Denied()
+                    raise self.error()
                 return [SimpleNamespace(path=str(path)) for path in self.files]
 
             def exe(self):
@@ -1372,6 +1693,14 @@ print('{"result":"kept on protocol stdout"}', flush=True)
         with patch.dict(sys.modules, {"psutil": fake([Process(mine, [held]), system, Process(mine + 1, denied=True)])}):
             self.assertEqual(retention._open_files_psutil(), {(info.st_dev, info.st_ino)})
         with patch.dict(sys.modules, {"psutil": fake([Process(mine, [held]), Process(mine, denied=True)])}):
+            self.assertIsNone(retention._open_files_psutil())
+        # psutil raises RuntimeError when macOS proc_pidinfo cannot list a process's descriptors.
+        failed = Process(mine, denied=True, exe="/usr/libexec/UserEventAgent", error=RuntimeError)
+        with patch.dict(sys.modules, {"psutil": fake([Process(mine, [held]), failed])}):
+            self.assertEqual(retention._open_files_psutil(), {(info.st_dev, info.st_ino)})
+        with patch.dict(
+            sys.modules, {"psutil": fake([Process(mine, [held]), Process(mine, denied=True, error=RuntimeError)])}
+        ):
             self.assertIsNone(retention._open_files_psutil())
 
     def test_timer_unit_bounds_each_run(self):

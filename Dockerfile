@@ -1,3 +1,30 @@
+# Shared Mathlib builds need bubblewrap with --overlay support (0.12 or newer); Bookworm ships
+# 0.8, so build a pinned release from source and copy only the binary into the runtime image.
+FROM debian:bookworm-slim AS bubblewrap
+ARG BUBBLEWRAP_VERSION=0.13.1
+ARG BUBBLEWRAP_SHA256=0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d
+# hadolint ignore=DL3008
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gcc \
+        libc6-dev \
+        libcap-dev \
+        meson \
+        ninja-build \
+        pkg-config \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN curl -fsSL "https://github.com/containers/bubblewrap/releases/download/v${BUBBLEWRAP_VERSION}/bubblewrap-${BUBBLEWRAP_VERSION}.tar.xz" \
+        -o bubblewrap.tar.xz \
+    && echo "${BUBBLEWRAP_SHA256}  bubblewrap.tar.xz" | sha256sum -c - \
+    && tar -xJf bubblewrap.tar.xz --strip-components=1 \
+    && meson setup build --prefix=/usr/local -Dman=disabled -Dtests=false -Dselinux=disabled \
+    && meson compile -C build \
+    && meson install -C build --destdir /out
+
 # A disposable Linux host for the Tau Ceti worker. The agent runs in host mode inside this
 # container; it does not use the more restrictive Bubble sandbox.
 FROM node:22-bookworm
@@ -14,6 +41,7 @@ RUN apt-get update \
         curl \
         git \
         jq \
+        libcap2 \
         python3 \
         python3-requests \
         ripgrep \
@@ -25,6 +53,8 @@ RUN apt-get update \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=bubblewrap /out/usr/local/bin/bwrap /usr/local/bin/bwrap
 
 # Lean toolchains are shared container infrastructure, not per-worker HOME state. Keep Elan itself
 # image-owned under /opt/elan, while Compose persists only /opt/elan/toolchains so the checkout's
@@ -59,7 +89,7 @@ RUN set -eux; \
 # clients so rebuilding a deployment uses known client versions; the scheduled image build detects
 # when a pinned client or its service contract stops working. Keep this after Elan so a client-version
 # bump does not invalidate the installer layer.
-ARG CLAUDE_CODE_VERSION=2.1.220
+ARG CLAUDE_CODE_VERSION=2.1.332
 ARG CODEX_VERSION=0.160.0
 RUN npm install -g \
     "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \

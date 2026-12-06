@@ -10,10 +10,14 @@ import json
 import math
 import os
 import random
+import re
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
+import threading
 import time
 import tomllib
 import urllib.error
@@ -27,7 +31,7 @@ from uuid import uuid4
 
 from . import oauth as credential_refresh
 from .config import Config, log
-from .constants import ALLOWED_TASKS, POLL, SANDBOX_DEFAULT
+from .constants import AGY_CMD, ALLOWED_TASKS, AUTHORING_DEFAULTS, POLL, SANDBOX_DEFAULT
 from .github import GitHubError
 
 
@@ -45,7 +49,7 @@ SESSION_WINDOW_S = 5 * 3600
 
 WEEK_WINDOW_S = 7 * 24 * 3600
 
-QUOTA_TTL = {"codex": 600, "claude": 3600}
+QUOTA_TTL = {"codex": 600, "claude": 3600, "agy": 600}
 
 # Poll Claude's usage endpoint independently of model requests. A loop's request to refresh means
 # "refresh if older than this", shared across workers, rather than once per round.
@@ -77,6 +81,92 @@ CLAUDE_RESET_SKEW_S = 60
 CLAUDE_REFRESH_SKEW_S = 5400
 CLAUDE_REFRESH_RETRY_S = 600
 
+# The same two bounds for the operator's Codex credential. An isolated worker's codex holds a
+# placeholder refresh token and cannot renew mid-round, so the skew has to outlast any
+# $TAUCETI_ROUND_TIMEOUT; two days of a ten-day access token leaves that margin.
+CODEX_REFRESH_SKEW_S = 48 * 3600
+CODEX_REFRESH_RETRY_S = 600
+
+# Codex's administrator layers (codex-rs/config/src/loader): the system config sits below the user's
+# config.toml, the requirements files above it, and a forced managed preference under this directory
+# (per user one level down) can set either.
+CODEX_SYSTEM_CONFIG = Path("/etc/codex/config.toml")
+CODEX_REQUIREMENT_FILES = (Path("/etc/codex/requirements.toml"), Path("/etc/codex/managed_config.toml"))
+CODEX_MANAGED_PREFERENCES = Path("/Library/Managed Preferences")
+# The ChatGPT plans for which Codex fetches no cloud policy (0.160.0 `cloud_config_eligible_auth` in
+# codex-rs/cloud-config/src/service.rs; 0.167.1 `ChatGptSource::auth` in .../chatgpt.rs). That policy
+# can set the store, as a default below the user's config.toml or as a requirement above it, and is
+# fetched on demand, so a credential whose plan is neither listed here nor named in
+# $TAUCETI_CODEX_REFRESH_PLANS is never renewed, whatever the user's config.toml says.
+CODEX_NO_CLOUD_POLICY_PLANS = frozenset(
+    {
+        "free",
+        "go",
+        "plus",
+        "pro",
+        "prolite",
+        "promax",
+        "team",
+        "self_serve_business_prolite",
+        "self_serve_business_usage_based",
+    }
+)
+
+
+# How long a renewing read waits for another TauCeti process's refresh of the same Codex credential
+# before giving up for this poll. Stop signals are held from the wait to the save, so this bounds how
+# long a stop can be delayed.
+CODEX_REFRESH_LOCK_WAIT_S = 20
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return Path(os.path.abspath(a)) == Path(os.path.abspath(b))
+
+
+def _codex_credential_target(path: Path) -> Path | None:
+    """The file a renewal of `path` must rewrite: its final target when it is a symlink, so the link
+    survives and every alias shares one lock and one set of markers. None, with a log line, for a
+    hard-linked file: replacing one name would leave the consumed refresh token under the others,
+    which is why Codex refuses them too. A missing file passes through; the caller finds it unrenewable."""
+    try:
+        target = path.resolve(strict=True)
+        links = os.stat(target).st_nlink
+    except OSError:
+        return path
+    if links > 1:
+        log(f"codex credential: not renewing ({target} is hard-linked; renewing one name would strand the others)")
+        return None
+    return target
+
+
+def codex_auto_refresh(value: str | None) -> bool:
+    """$TAUCETI_CODEX_AUTO_REFRESH: `1` lets the worker renew the operator's Codex credential, unset,
+    empty or `0` does not; anything else raises ValueError, so a misspelt opt-in is not silently off."""
+    if value in (None, "", "0"):
+        return False
+    if value == "1":
+        return True
+    raise ValueError(f"$TAUCETI_CODEX_AUTO_REFRESH={value!r}: expected 1 or 0")
+
+
+def codex_refresh_plans(value: str | None) -> frozenset[str]:
+    """The plans $TAUCETI_CODEX_REFRESH_PLANS adds to CODEX_NO_CLOUD_POLICY_PLANS: comma-separated plan
+    strings exactly as Codex's tokens spell them. Unset or empty adds none; anything else that is not
+    such a list raises ValueError."""
+    if not value:
+        return frozenset()
+    plans = value.split(",")
+    bad = [p for p in plans if not re.fullmatch(r"[a-z0-9_]+", p)]
+    if bad:
+        raise ValueError(
+            f"$TAUCETI_CODEX_REFRESH_PLANS={value!r}: expected comma-separated lowercase plan names, got {bad[0]!r}"
+        )
+    return frozenset(plans)
+
+
 # Shared TauCeti usage observations live beside the credential source.
 CLAUDE_QUOTA_DIRNAME = ".tauceti-quota"
 
@@ -96,11 +186,11 @@ CLAUDE_QUOTA_DIRNAME = ".tauceti-quota"
 # in the window, while still permitting the whole quota before the window rolls.
 # The older default, the identity line used% < elapsed%, is still one spec away: `--pace 0:0,100:100`.
 #
-# $TAUCETI_PACE_CLAUDE / $TAUCETI_PACE_CODEX (--pace-claude / --pace-codex) give one provider's windows
-# a curve of their own; a provider without one paces on $TAUCETI_PACE.
+# $TAUCETI_PACE_CLAUDE / $TAUCETI_PACE_CODEX / $TAUCETI_PACE_AGY (--pace-claude / --pace-codex /
+# --pace-agy) give one provider's windows a curve of their own; a provider without one paces on $TAUCETI_PACE.
 _DEFAULT_PACE = [(0.0, 0.0), (60.0, 40.0), (100.0, 100.0)]
 
-PACE_PROVIDERS = ("claude", "codex")
+PACE_PROVIDERS = ("claude", "codex", "agy")
 
 _PACE_CACHE: dict[str, list[tuple[float, float]]] = {}
 
@@ -620,20 +710,151 @@ def _claude_readings(payload: dict, now: float | None = None) -> list[Reading]:
     return [_claude_window_reading(payload, w, now) for w in ("session", "weekly")]
 
 
+# How long a Claude agent's stream reuses one look at the paced credential before checking again for a
+# renewed token. A macOS Keychain read is a subprocess, too costly for every rate_limit_event.
+CLAUDE_STREAM_CREDS_RECHECK_S = 60
+
+
+def _claude_stream_payload(windows: object, observed_at: float) -> dict | None:
+    """Claude Code's `rate_limit_info.unifiedWindows`, rewritten in the usage endpoint's flat shape
+    (`five_hour` / `seven_day`, each `{utilization: percent, resets_at: ISO-8601}`), or None when it
+    does not describe BOTH windows that gate the worker with a usable figure and a live clock.
+
+    The stream states utilization as a 0-1 fraction and the reset as unix seconds, both copied from the
+    model response's rate-limit headers; the endpoint states a percentage and an ISO timestamp. A
+    window missing or unreadable here is not evidence that it is idle, so it rejects the whole reading.
+    So does a reset clock at or before `observed_at`: the endpoint classifier reads an elapsed clock as
+    the idle gap after a reset, which is right for a live endpoint answer but not for an event that may
+    describe a window that has since ended. A figure that is already a percentage would read 100 times
+    too high, which blocks rather than permits."""
+    if not isinstance(windows, dict) or not _finite_num(observed_at):
+        return None
+    from datetime import UTC, datetime
+
+    payload = {}
+    for key in ("five_hour", "seven_day"):
+        window = windows.get(key)
+        if not isinstance(window, dict):
+            return None
+        used, resets = window.get("utilization"), window.get("resetsAt")
+        if not _finite_num(used) or used < 0 or not _finite_num(resets) or resets <= observed_at:
+            return None
+        try:
+            resets_at = datetime.fromtimestamp(resets, UTC).isoformat()
+        except (ValueError, OverflowError, OSError):
+            return None
+        payload[key] = {"utilization": used * 100, "resets_at": resets_at}
+    return payload
+
+
+def _claude_access_token(path: object) -> str | None:
+    """The access token in a Claude credential file, or None. Never raises."""
+    try:
+        token = _as_dict(_as_dict(_read_json_file(Path(path))).get("claudeAiOauth")).get("accessToken")
+    except (TypeError, ValueError, OSError):
+        return None
+    return token if isinstance(token, str) and token else None
+
+
+def _readings_valid_until(readings: list[Reading], observed_at: float, ttl: float) -> float | None:
+    """Share well-formed active/idle observations until TTL or an original active reset."""
+    if any(r.state not in (STATE_ACTIVE, STATE_IDLE) for r in readings):
+        return None
+    return min(
+        [
+            observed_at + ttl,
+            *[r.resets_at for r in readings if r.state == STATE_ACTIVE and r.resets_at is not None],
+        ]
+    )
+
+
 def _claude_valid_until(readings: list[Reading], observed_at: float) -> float | None:
     """Share well-formed active/idle observations until TTL or an original active reset.
 
     Classify at the fetch time, including on cache reads: an old active window
     must never become a fresh idle observation just because its reset passed.
     """
-    if any(r.state not in (STATE_ACTIVE, STATE_IDLE) for r in readings):
-        return None
-    return min(
-        [
-            observed_at + QUOTA_TTL["claude"],
-            *[r.resets_at for r in readings if r.state == STATE_ACTIVE and r.resets_at is not None],
+    return _readings_valid_until(readings, observed_at, QUOTA_TTL["claude"])
+
+
+def _agy_quota_group(model: str | None) -> str:
+    """Select the Antigravity quota group covering `model`."""
+    m = (model or AUTHORING_DEFAULTS["agy"][0]).strip().lower()
+    return "Claude and GPT models" if m.startswith(("claude-", "gpt-")) else "Gemini Models"
+
+
+def _agy_bucket_reading(window: str, bucket: object, now: float) -> Reading:
+    source = "command.data.groups"
+    if bucket is _ABSENT_REC:
+        return Reading(window, STATE_ABSENT, detail="limit missing from agy usage response", source=source)
+    if not isinstance(bucket, dict):
+        return Reading(window, STATE_MALFORMED, detail=f"bucket is not an object ({source})", source=source)
+    norm: dict[str, object] = {}
+    if "remaining_fraction" in bucket:
+        rem = bucket["remaining_fraction"]
+        if rem is None:
+            norm["percent"] = None
+        elif not _finite_num(rem) or rem < 0 or rem > 1:
+            return Reading(window, STATE_MALFORMED, detail=f"remaining_fraction out of range ({source})", source=source)
+        else:
+            norm["percent"] = round((1.0 - float(rem)) * 100.0, 6)
+    if "reset_time" in bucket:
+        norm["resets_at"] = bucket["reset_time"]
+    window_s = _WINDOW_S[window]
+    state, detail, used, resets = _claude_record_state(norm, now, window_s)
+    if state == STATE_ACTIVE and used == 0 and resets is not None and resets >= now + window_s - CLAUDE_RESET_SKEW_S:
+        # Antigravity keeps an unopened 100%-remaining window's reset_time sliding at
+        # ~now + window_s instead of returning null. Under default 60:40 pacing (0% budget at 0%
+        # elapsed), pacing it as active holds the window at `at-budget` (`used 0% = 0%`) forever.
+        # Treat a full bucket whose reset is still a full window away as idle so startup-spend
+        # policy governs first use cleanly (permitting 60:40, still blocking explicit zero plateaus).
+        return Reading(window, STATE_IDLE, used, None, None, source)
+    if detail and state == STATE_MALFORMED:
+        detail = f"{detail} ({source})"
+    return Reading(window, state, used, resets, detail, source)
+
+
+def _agy_readings(payload: object, group_name: str, now: float | None = None) -> list[Reading]:
+    """Read session (`5h`) and weekly (`weekly`) quota buckets for `group_name` from `agy -p /usage`."""
+    now = time.time() if now is None else now
+    source = "command.data.groups"
+    if not isinstance(payload, dict):
+        return [
+            Reading(w, STATE_MALFORMED, detail=f"agy usage response is not an object ({source})", source=source)
+            for w in ("session", "weekly")
         ]
-    )
+    cmd = payload.get("command")
+    data = cmd.get("data") if isinstance(cmd, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return [
+            Reading(w, STATE_ABSENT, detail="groups missing from agy usage response", source=source)
+            for w in ("session", "weekly")
+        ]
+    group = next((g for g in groups if isinstance(g, dict) and g.get("name") == group_name), None)
+    if group is None:
+        return [
+            Reading(w, STATE_ABSENT, detail=f"{group_name} group missing from agy usage response", source=source)
+            for w in ("session", "weekly")
+        ]
+    buckets = group.get("buckets")
+    if not isinstance(buckets, list):
+        return [
+            Reading(w, STATE_MALFORMED, detail=f"buckets is not a list ({source})", source=source)
+            for w in ("session", "weekly")
+        ]
+    by_window: dict[str, object] = {}
+    for bucket in buckets:
+        if not isinstance(bucket, dict):
+            continue
+        win = {"5h": "session", "weekly": "weekly"}.get(str(bucket.get("window") or ""))
+        if win and win not in by_window:
+            by_window[win] = bucket
+    return [_agy_bucket_reading(w, by_window.get(w, _ABSENT_REC), now) for w in ("session", "weekly")]
+
+
+def _agy_valid_until(readings: list[Reading], observed_at: float) -> float | None:
+    return _readings_valid_until(readings, observed_at, QUOTA_TTL["agy"])
 
 
 def _codex_clocks(w: object) -> tuple[float, float] | None:
@@ -678,14 +899,14 @@ def _codex_valid_until(payload: dict, observed_at: float) -> float | None:
     return min(resets) if resets else None
 
 
-def _window_from_reading(r: Reading, now: float | None = None) -> Window:
+def _window_from_reading(r: Reading, now: float | None = None, provider: str = "claude") -> Window:
     """Pace active data at its observation time; idle supplies no invented clock."""
     if r.state == STATE_ACTIVE:
         window_s = _WINDOW_S[r.window]
         elapsed = (window_s - (r.resets_at - (time.time() if now is None else now))) / window_s * 100
-        return _classify_window(r.window, r.used, elapsed, r.resets_at, False, "claude")
+        return _classify_window(r.window, r.used, elapsed, r.resets_at, False, provider)
     if r.state == STATE_IDLE:
-        blocked = _idle_spend_block(pace_curve("claude"))
+        blocked = _idle_spend_block(pace_curve(provider))
         return Window(
             r.window,
             None,
@@ -1085,6 +1306,74 @@ def _write_json_atomic(path: Path, data: dict) -> None:
         raise
 
 
+def _codex_toml(path: Path) -> dict | str | None:
+    """One Codex config or requirements file: its table, None when it is absent, or an `unreadable:`
+    reason."""
+    try:
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        return f"unreadable:{type(e).__name__}"
+    return data if isinstance(data, dict) else "unreadable:not-a-table"
+
+
+def _codex_store_setting(path: Path) -> str | None:
+    """The `cli_auth_credentials_store` one Codex config file sets: None when the file or the key is
+    absent, the value when it is a string, an `unreadable:` reason otherwise."""
+    data = _codex_toml(path)
+    if not isinstance(data, dict):
+        return data
+    if "cli_auth_credentials_store" not in data:
+        return None
+    value = data["cli_auth_credentials_store"]
+    return value if isinstance(value, str) else "unreadable:non-string-value"
+
+
+def _codex_managed_preferences() -> bool:
+    """Whether a managed com.openai.codex preference exists; an unreadable directory counts as one."""
+    # os.scandir, not Path.glob: glob skips directories it cannot list instead of raising.
+    name = "com.openai.codex.plist"
+    try:
+        with os.scandir(CODEX_MANAGED_PREFERENCES) as entries:
+            for entry in entries:
+                if entry.name == name:
+                    return True
+                if entry.is_dir(follow_symlinks=False):
+                    with os.scandir(entry.path) as inner:
+                        if any(e.name == name for e in inner):
+                            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+@contextmanager
+def _stop_deferred():
+    """Hold SIGTERM and SIGINT until the block ends, then deliver them to the handlers they had. The
+    token endpoint retires a refresh token when it answers, so an exchange unwound before its write
+    leaves only the consumed one on disk. The wait for the refresh lock is bounded by the caller's lock
+    timeout and each network operation by the request timeout."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending: list[int] = []
+    previous = {
+        sig: signal.signal(sig, lambda signum, _frame: pending.append(signum))
+        for sig in (signal.SIGTERM, signal.SIGINT)
+    }
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+        for sig in dict.fromkeys(pending):
+            signal.raise_signal(sig)
+
+
 def _read_marker(p: Path) -> str | None:
     try:
         with p.open() as stream:
@@ -1195,6 +1484,21 @@ def mirror_creds(cfg: Config) -> None:
             rt_key="refresh_token",
             rt_placeholder=CODEX_RT_PLACEHOLDER,
         )
+    iso_agy = cfg.home / ".gemini" / "antigravity-cli"
+    src_agy = _read_marker(iso_agy / ".tauceti-creds-source")
+    if src_agy:
+        sd = _read_json_file(Path(src_agy) / "antigravity-oauth-token")
+        stok = _as_dict(_as_dict(sd).get("token")).get("access_token")
+        if isinstance(stok, str) and stok:
+            dst = iso_agy / "antigravity-oauth-token"
+            dd = _read_json_file(dst) or {}
+            dtok = _as_dict(dd.get("token")).get("access_token")
+            if dtok != stok or dd.get("id_token_email") != sd.get("id_token_email"):
+                dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                try:
+                    _write_json_atomic(dst, sd)
+                except OSError:
+                    pass
 
 
 def _jwt_claims(token: str | None) -> dict:
@@ -1419,6 +1723,8 @@ class Quota:
             if provider == "claude":
                 oauth, _ = self._claude_creds()
                 token = (oauth or {}).get("accessToken")
+            elif provider == "agy":
+                return self._agy_fp()
             else:
                 token = ((self._codex_creds() or {}).get("tokens") or {}).get("access_token")
             return self._fingerprint(token)
@@ -1439,10 +1745,158 @@ class Quota:
                 if sys.platform == "darwin" and usage is None
                 else _as_dict(reader(usage or source / ".credentials.json")).get("claudeAiOauth")
             )
+        elif provider == "agy":
+            source = self._agy_creds_source()
+            value = {"source": str(source)}
+            inst = source / "installation_id"
+            state = source / "jetski_state.pbtxt"
+            tok = source / "antigravity-oauth-token"
+            if _safe_exists(inst):
+                try:
+                    value["installation_id"] = inst.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+            if _safe_exists(state):
+                value["has_state"] = True
+            if _safe_exists(tok):
+                value["has_oauth_token"] = True
+                tok_data = _as_dict(reader(tok))
+                email = tok_data.get("id_token_email")
+                if isinstance(email, str) and email:
+                    value["id_token_email"] = email
         else:
             source = self._codex_creds_source()
             value = reader(source / "auth.json")
         return source, value
+
+    def claude_stream_identity(self, agent_env: dict) -> tuple[str, str] | None:
+        """(credential fingerprint, account key) from ONE credential snapshot, frozen at launch so an
+        account switch cannot receive this run's readings (a renewal on the same account can; see
+        _claude_stream_fp). None when unavailable, or when the agent's own credential is not tied to
+        that account: an agent authenticating with $CLAUDE_CODE_OAUTH_TOKEN, or a separate usage login
+        whose account is not verified to be the agents'. Never raises, since stream sharing must not
+        become a launch dependency."""
+        try:
+            if str(agent_env.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip() or (
+                claude_usage_credentials() is not None and not claude_usage_identity_verified(self.cfg)
+            ):
+                return None
+            oauth, _ = self._claude_creds()
+            fp = self._fingerprint((oauth or {}).get("accessToken"))
+            return (fp, self._claude_account_key(oauth)) if fp else None
+        except Exception:
+            return None
+
+    def _claude_stream_fp(self, launch_fp: str, account: str) -> str | None:
+        """The credential fingerprint a stream reading is stored under, or None to drop it.
+
+        Pacing looks a reading up by the CURRENT token's fingerprint, so a token renewed during a long
+        run would strand every later reading under the launch fingerprint. Follow a renewal only when
+        the current credential names a provider ACCOUNT id (not an organization or email, which several
+        accounts can share) and the launch account key is that same id; any other id means the login
+        changed, or cannot be shown not to have, and this run's readings must not describe it. Keep the
+        launch fingerprint when the credential is unreadable or names no account id, or when the launch
+        account is only known by the credential's location, which cannot tell a renewal from a login to
+        another account. Rechecked at most every CLAUDE_STREAM_CREDS_RECHECK_S. Never raises."""
+        now = time.time()
+        cached = getattr(self, "_claude_stream_creds", None)
+        if cached is None or now - cached[0] >= CLAUDE_STREAM_CREDS_RECHECK_S:
+            try:
+                oauth, _ = self._claude_creds()
+                ids = [(oauth or {}).get(k) for k in ("accountUuid", "account_uuid", "accountId")]
+                key = next((f"account:{i}" for i in ids if isinstance(i, str) and i), None)
+                cached = (now, self._fingerprint((oauth or {}).get("accessToken")), key)
+            except Exception:
+                cached = (now, None, None)
+            self._claude_stream_creds = cached
+        _, current, key = cached
+        if not current or current == launch_fp or not account.startswith("account:"):
+            return launch_fp
+        if key is None:
+            return launch_fp
+        return current if key == account else None
+
+    @contextmanager
+    def _try_usage_lock(self, account: str):
+        """The endpoint fetcher's lock (see _usage_lock), taken WITHOUT waiting: yields False when a
+        fetch or another writer holds it, or when no usage directory can be locked. Selects the same
+        shared fallback as _usage_lock when the credential directory is read-only."""
+        fd = None
+        for attempt in range(2):
+            try:
+                directory = self._usage_dir("claude")
+                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fd = os.open(directory / f"fetch-{self._fingerprint(account)}.lock", os.O_CREAT | os.O_WRONLY, 0o600)
+                break
+            except OSError:
+                if attempt or getattr(self, "cfg", None) is None or hasattr(self, "_claude_usage_directory"):
+                    break
+                self._claude_usage_directory = self._claude_usage_fallback()
+        if fd is None:
+            yield False
+            return
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                yield False
+                return
+            yield True
+        finally:
+            os.close(fd)
+
+    def note_claude_stream_windows(
+        self, windows: object, identity: tuple[str, str] | None, observed_at: float | None = None
+    ) -> bool:
+        """Share a usage reading that a Claude agent's own stream reported, so the next pacing decision
+        need not ask the rate-limited usage endpoint. Returns whether it was stored.
+
+        `identity` comes from claude_stream_identity() at launch; the entry is keyed by that credential,
+        or by its renewal on the same account (see _claude_stream_fp), exactly like an endpoint reading
+        for the same token. The reading must describe both gating
+        windows with clocks still running, and is then judged like an endpoint reading (TTL, resets,
+        pacing). It is written only under the endpoint fetcher's lock, never waiting for it, so the
+        stream keeps draining and a busy lock just skips this reading. Under that lock it never replaces
+        a reading observed later, never lowers a stored figure for the same window, and never recreates
+        an entry for a credential the endpoint rejected (HTTP 401): renewal must still see that
+        rejection. It does not end a usage-endpoint cooldown."""
+        if not identity:
+            return False
+        launch_fp, account = identity
+        fp = self._claude_stream_fp(launch_fp, account)
+        if not fp:
+            return False
+        observed_at = time.time() if observed_at is None else observed_at
+        payload = _claude_stream_payload(windows, observed_at)
+        if payload is None:
+            return False
+        valid_until = _claude_valid_until(_claude_readings(payload, observed_at), observed_at)
+        if valid_until is None:
+            return False
+        with self._try_usage_lock(account or fp) as held:
+            if not held:
+                return False
+            rejection = _read_json_file(self._auth_refusal_path("claude", fp))
+            if isinstance(rejection, dict) and rejection.get("code") == 401:
+                return False
+            existing = _read_json_file(self._raw_path("claude", fp))
+            if isinstance(existing, dict) and existing.get("fp") == fp:
+                at = existing.get("fetched_at")
+                if _finite_num(at) and at >= observed_at:
+                    return False
+                if _finite_num(at) and isinstance(existing.get("payload"), dict):
+                    # Usage only rises inside a window, but an event can restate an agent's older
+                    # headers. Never lower a stored figure for the same window (same reset clock).
+                    for old in _claude_readings(existing["payload"], at):
+                        new = payload[_FLAT_KEY[old.window]]
+                        if (
+                            old.state == STATE_ACTIVE
+                            and old.used is not None
+                            and old.resets_at is not None
+                            and abs(old.resets_at - _parse_iso(new["resets_at"])) <= CLAUDE_RESET_SKEW_S
+                        ):
+                            new["utilization"] = max(new["utilization"], old.used)
+            return self._store_raw("claude", payload, fp, valid_until, observed_at, source="claude-stream")
 
     def _model_refusal_path(self, provider: str, credential: str) -> Path:
         return self._usage_dir(provider) / f"model-refusal-{provider}-{self._fingerprint(credential)}.json"
@@ -1518,6 +1972,8 @@ class Quota:
             if _finite_num(at) and at <= time.time() and isinstance(payload, dict):
                 if provider == "claude":
                     previous, _ = self._from_cached_claude((payload, at))
+                elif provider == "agy":
+                    previous = self._agy_from_payload(payload, at)
                 else:
                     previous = self._codex_from_payload(payload, at)
                 exhausted = [
@@ -1624,18 +2080,22 @@ class Quota:
         fp: str | None,
         valid_until: float | None = None,
         fetched_at: float | None = None,
-    ) -> None:
+        source: str | None = None,
+    ) -> bool:
         # `fetched_at` is the instant the caller OBSERVED this payload, kept whole (not truncated to the
         # second) so that re-reading the entry reproduces the verdict the caller already acted on.
         path = self._raw_path(provider, fp)
         entry = {"fetched_at": time.time() if fetched_at is None else fetched_at, "fp": fp, "payload": payload}
         if valid_until is not None:
             entry["valid_until"] = valid_until
+        if source is not None:
+            entry["source"] = source  # diagnostics only; readers judge every entry the same way
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             _write_json_atomic(path, entry)
         except OSError:
-            pass  # the successfully fetched reading is still usable by this caller
+            return False  # the successfully fetched reading is still usable by this caller
+        return True
 
     def _cooldown_path(self, provider: str, key: str | None) -> Path:
         return self._usage_dir(provider) / f"ratelimit-{provider}-{self._fingerprint(key) or 'none'}.json"
@@ -1829,7 +2289,7 @@ class Quota:
             conflict=conflict or email_conflict,
         )
 
-    def _codex_credentials_store(self) -> str | None:
+    def _codex_credentials_store(self, directory: Path | None = None) -> str | None:
         """Why auth.json may NOT be the credential codex uses, or None when it provably is.
 
         The invariant is deliberately one-sided: None means VERIFIED file-backed, so every path that
@@ -1844,27 +2304,15 @@ class Quota:
         available, so which store wins depends on the machine the agent lands on, and keyring
         availability can change between here and launch. Only the exact string `file` passes; codex
         itself rejects `" FILE "` and friends, so normalising them would be inventing an agreement it
-        does not have."""
-        cfg_path = codex_dir(self.cfg.home) / "config.toml"
-        try:
-            with open(cfg_path, "rb") as fh:
-                data = tomllib.load(fh)
-        except FileNotFoundError:
-            pass  # no user config ⇒ codex's default, which is file
-        except (OSError, tomllib.TOMLDecodeError) as e:
-            # NOT "codex would fail to start anyway": a permission or transient I/O error can clear
-            # before launch, and TauCeti's entitlement probe passes --ignore-user-config, so some codex
-            # invocations start happily on a config we could not read. We simply do not know.
-            return f"unreadable:{type(e).__name__}"
-        else:
-            if not isinstance(data, dict):
-                return "unreadable:not-a-table"
-            if "cli_auth_credentials_store" in data:
-                value = data["cli_auth_credentials_store"]
-                if not isinstance(value, str):
-                    return "unreadable:non-string-value"
-                if value != "file":
-                    return value
+        does not have.
+
+        `directory` is the CODEX_HOME whose config to read, by default this worker's own."""
+        # NOT "codex would fail to start anyway" for an unreadable file: a permission or transient I/O
+        # error can clear before launch, and TauCeti's entitlement probe passes --ignore-user-config, so
+        # some codex invocations start happily on a config we could not read. We simply do not know.
+        value = _codex_store_setting((directory or codex_dir(self.cfg.home)) / "config.toml")
+        if value is not None and value != "file":
+            return value
         # A trusted project-level config layer overrides the user one — verified against 0.146.0: a
         # trusted <project>/.codex/config.toml setting `ephemeral` makes doctor report Ephemeral even
         # when the user config says `file`. Host rounds launch codex with cwd set to the checkout, so
@@ -2024,12 +2472,17 @@ class Quota:
         tok = auth.get("tokens") or {}
         return self._fingerprint(self._codex_account_id(auth) or tok.get("access_token"))
 
-    def codex(self, *, refresh: bool = False) -> Provider:
-        result = self._codex_pass(refresh=refresh)
+    def codex(self, *, refresh: bool = False, renew: bool = False) -> Provider:
+        """Read the Codex usage endpoint and report whether codex may run. `renew` is the same per-caller
+        opt-in as Quota.claude's: only a caller about to act on the verdict may rotate the token."""
+        result = self._codex_pass(refresh=refresh, renew=renew)
         return self._with_model_refusal("codex", result)
 
-    def _codex_pass(self, *, refresh: bool = False) -> Provider:
+    def _codex_pass(self, *, refresh: bool = False, renew: bool = False) -> Provider:
         if not getattr(self, "_cache_only", False):
+            # Renew before mirroring, so a rotation reaches an isolated worker's copy in the same call.
+            if renew:
+                self._refresh_codex_credential()
             mirror_creds(self.cfg)  # re-sync the isolated copy from the operator's fresh file
         # The pacer reads auth.json for the token it measures usage with, so it inherits the same
         # assumption --account does: that auth.json is the credential codex uses. Under a non-file
@@ -2085,10 +2538,12 @@ class Quota:
             if isinstance(e, UsageTransportError):
                 return self._telemetry_failure("codex", fp, str(e), retry_after=self._cooldown("codex", fp)[0])
             return Provider("codex", False, None, error=str(e))
-        # The worker never refreshes (the operator owns the single-use refresh token). On expiry the
-        # access token simply reads as unavailable until the operator's external refresher rotates it
-        # and mirror_creds picks it up next cycle.
+        # Without $TAUCETI_CODEX_AUTO_REFRESH=1 the worker never refreshes (the operator owns the single-use refresh
+        # token). On expiry the access token simply reads as unavailable until the operator's external
+        # refresher rotates it and mirror_creds picks it up next cycle.
         if code != 200 or not payload:
+            if code == 401 and renew and self._refresh_codex_credential(force=True):
+                return self._codex_pass(refresh=True)
             self._start_cooldown("codex", fp, code, retry_after)
             retry_after = retry_after or self._cooldown("codex", fp)[0] or None
             if code == 401:
@@ -2175,6 +2630,141 @@ class Quota:
         nxt = self._next_eligible(wins, now, "codex")
         return Provider("codex", avail, "gpt-5" if avail else None, wins, None, nxt)
 
+    def _codex_effective_store(self, directory: Path | None = None) -> str | None:
+        """_codex_credentials_store for a CODEX_HOME, with the administrator layers resolved in
+        Codex's order: a requirements file or managed preference overrides the user's config.toml,
+        which overrides the system config. None only when every layer that applies says file or is
+        silent; a layer that exists but cannot be read is a reason, as it is for the user's."""
+        if _codex_managed_preferences():
+            return "managed-preferences"
+        for path in CODEX_REQUIREMENT_FILES:
+            value = _codex_store_setting(path)
+            if value is not None and value != "file":
+                return value
+        if reason := self._codex_credentials_store(directory):
+            return reason
+        if _codex_store_setting((directory or codex_dir(self.cfg.home)) / "config.toml") is None:
+            value = _codex_store_setting(CODEX_SYSTEM_CONFIG)
+            if value is not None and value != "file":
+                return value
+        return None
+
+    def _codex_launch_dirs(self) -> list[Path]:
+        """Every directory the worker starts Codex from on this host: the checkout (authoring, repair,
+        overlap fixes), the state directory (the model-access probe), and the fresh directories made per
+        launch for the progress writer, an overlap scan and the security audit, each represented by a
+        not-yet-existing child of the directory it is made in."""
+        dirs = []
+        if (checkout := getattr(self.cfg, "checkout", None)) is not None:
+            dirs.append(Path(checkout))
+        if (state := getattr(self.cfg, "state", None)) is not None:
+            state = Path(state)
+            dirs += [
+                state,
+                state / "progress/writing/writer-",
+                state / "overlap-runs/run-",
+            ]
+        dirs.append(Path(tempfile.gettempdir()) / "tauceti-security-review-")
+        return dirs
+
+    def _codex_project_store(self) -> str | None:
+        """Why a project layer Codex may load for one of its launch directories may set a store other
+        than file, or None. Codex reads .codex/config.toml in every directory from its working directory
+        up to the project root, above the user layer; the root depends on `project_root_markers`, which
+        a cloud default can set, so every ancestor up to / is read instead."""
+        home = codex_dir(self.cfg.home)
+        skip = {Path(os.path.abspath(home)), home.resolve()}
+        seen: set[Path] = set()
+        for directory in self._codex_launch_dirs():
+            for base in {Path(os.path.abspath(directory)), directory.resolve()}:
+                for ancestor in (base, *base.parents):
+                    dot = ancestor / ".codex"
+                    if dot in seen or dot in skip:
+                        continue
+                    seen.add(dot)
+                    value = _codex_store_setting(dot / "config.toml")
+                    if value is not None and value != "file":
+                        return f"project:{value}"
+        return None
+
+    def _refresh_codex_credential(self, *, force: bool = False) -> bool:
+        """Codex's counterpart of _refresh_claude_credential: rotate the operator's source auth.json when
+        its access token has expired or is about to, and report whether the file changed. Unlike
+        Claude's it runs on macOS, where Codex also keeps a file.
+
+        Its opt-in is $TAUCETI_CODEX_AUTO_REFRESH=1, not --auto-refresh. The Codex CLI renews the same
+        file without taking TauCeti's lock, so only the operator can say that no `codex` session or
+        other refresher shares it; --auto-refresh asserts that for the Claude credential alone.
+
+        It stands down when codex's credential store is not verifiably that file: a keyring login can
+        share the refresh token a leftover auth.json still carries, and spending it here would log that
+        login out. An isolated worker spends the source's token, so the source directory's own config
+        must pass as well as the worker's, each resolved with Codex's administrator layers, and no
+        project layer reachable from a directory the worker launches Codex from may set another store.
+
+        A workspace cloud policy or an enrolled `config_server` (directly or through `[gateway]`) can
+        also set the store, as a default or as a requirement that outranks the user's config.toml, so
+        the plan must be one Codex fetches no cloud policy for, or one the operator names, and no
+        configuration server may be enrolled.
+
+        The credential is renewed where it lives: a symlinked auth.json is renewed at its target, as
+        Codex does, and a hard-linked one or one whose mirror is the same file is left alone."""
+        try:
+            if not codex_auto_refresh(os.environ.get("TAUCETI_CODEX_AUTO_REFRESH")):
+                return False
+        except ValueError as e:
+            log(f"codex credential: not renewing ({e})")
+            return False
+        source = self._codex_creds_source()
+        if self._codex_effective_store() is not None or self._codex_effective_store(source) is not None:
+            return False
+        if self._codex_project_store() is not None:
+            return False
+        tokens = _as_dict(_as_dict(_read_json_file(source / "auth.json")).get("tokens"))
+        plans = {_TokenIdentity.of(_jwt_claims(tokens.get(key))).plan for key in ("access_token", "id_token")} - {None}
+        try:
+            named = codex_refresh_plans(os.environ.get("TAUCETI_CODEX_REFRESH_PLANS"))
+        except ValueError as e:
+            log(f"codex credential: not renewing ({e})")
+            return False
+        if not plans or not plans <= CODEX_NO_CLOUD_POLICY_PLANS | named:
+            return False
+        if any(
+            key in _as_dict(_codex_toml(path))
+            for path in CODEX_REQUIREMENT_FILES
+            for key in ("config_server", "gateway")
+        ):
+            return False
+        credentials = _codex_credential_target(source / "auth.json")
+        if credentials is None:
+            return False
+        prov = credential_refresh.provider("codex", credentials=credentials)
+        if prov.mirror is not None and _same_file(prov.mirror, credentials):
+            log(f"codex credential: not renewing ({credentials} is also the refresh mirror)")
+            return False
+        if not credential_refresh.renewable(prov):
+            return False
+        if not force:
+            expiry = credential_refresh.expires_at(prov)
+            if expiry is None or expiry > time.time() + CODEX_REFRESH_SKEW_S:
+                return False
+        try:
+            with _stop_deferred():
+                result = credential_refresh.refresh_if_due(
+                    prov,
+                    CODEX_REFRESH_SKEW_S,
+                    force=force,
+                    attempt_interval_seconds=CODEX_REFRESH_RETRY_S,
+                    lock_timeout_seconds=CODEX_REFRESH_LOCK_WAIT_S,
+                )
+        except (OSError, RuntimeError, ValueError) as e:
+            log(f"codex credential: refresh failed ({e}) — codex stays unavailable until it is renewed")
+            return False
+        if result == "refreshed":
+            log(f"codex credential: access token renewed ({prov.credentials})")
+            return True
+        return False
+
     # --- Claude ------------------------------------------------------------
     def _claude_creds(self) -> tuple[dict | None, bool]:
         """Returns (oauth_block, from_keychain). The block is Claude Code's {accessToken, refreshToken,
@@ -2252,6 +2842,7 @@ class Quota:
             expiry = credential_refresh.expires_at(prov)
             if expiry is None or expiry > time.time() + CLAUDE_REFRESH_SKEW_S:
                 return False
+        before = _claude_access_token(prov.credentials)
         try:
             result = credential_refresh.refresh_if_due(
                 prov,
@@ -2264,8 +2855,42 @@ class Quota:
             return False
         if result == "refreshed":
             log(f"claude credential: access token renewed ({prov.credentials})")
+            self._carry_claude_reading(before, _claude_access_token(prov.credentials))
             return True
         return False
+
+    def _carry_claude_reading(self, old_token: str | None, new_token: str | None) -> bool:
+        """After this worker renewed its own token, keep the cached usage reading for the new one.
+
+        The cache is keyed by access token, so a renewal otherwise leaves the next pacing read nothing
+        but the rate-limited usage endpoint, and a 429 there would park the worker with no reading at
+        all. A refresh-token exchange returns a token for the same account, so the reading still
+        describes it and is judged exactly as before (its own fetch time, TTL and resets). Only under
+        the fetcher's lock, never waited for; never over an entry the new token already has; never
+        raises. A credential the endpoint rejected (HTTP 401) has no entry left to carry."""
+        try:
+            old, new = self._fingerprint(old_token), self._fingerprint(new_token)
+            if not old or not new or old == new:
+                return False
+            oauth, _ = self._claude_creds()
+            with self._try_usage_lock(self._claude_account_key(oauth)) as held:
+                if not held:
+                    return False
+                entry = _read_json_file(self._raw_path("claude", old))
+                if not isinstance(entry, dict) or entry.get("fp") != old or not isinstance(entry.get("payload"), dict):
+                    return False
+                if _read_json_file(self._raw_path("claude", new)) is not None:
+                    return False
+                return self._store_raw(
+                    "claude",
+                    entry["payload"],
+                    new,
+                    entry.get("valid_until"),
+                    entry.get("fetched_at"),
+                    entry.get("source"),
+                )
+        except Exception:
+            return False
 
     def claude(self, *, refresh: bool = False, renew: bool = False) -> Provider:
         result = self._claude_read(refresh=refresh, renew=renew)
@@ -2597,6 +3222,227 @@ class Quota:
         blocked = [t for t in soon if t]
         return min(blocked) if blocked else None
 
+    # --- agy (Antigravity subscription CLI) ---------------------------------------------------------
+
+    @staticmethod
+    def _agy_target_model(model: str | None = None) -> str:
+        return (model or os.environ.get("TAUCETI_AUTHORING_AGY_MODEL") or "").strip() or AUTHORING_DEFAULTS["agy"][0]
+
+    @classmethod
+    def _agy_target_models(cls, model: str | None = None) -> list[str]:
+        """The models whose quota groups an agy worker spends, authoring model first.
+
+        An agy worker authors with its authoring model (`--author-model`, which the CLI exports as
+        TAUCETI_AUTHORING_AGY_MODEL, or the default) and reviews with TAUCETI_REVIEW_AGY_MODEL (or the
+        default). When the two sit in different groups ("Gemini Models" and "Claude and GPT models")
+        both must have room, because the pacer runs before the round knows which it will do."""
+        if model:
+            return [model.strip()]
+        authoring = cls._agy_target_model()
+        review = (os.environ.get("TAUCETI_REVIEW_AGY_MODEL") or "").strip() or AUTHORING_DEFAULTS["agy"][0]
+        return [authoring] if _agy_quota_group(review) == _agy_quota_group(authoring) else [authoring, review]
+
+    @staticmethod
+    def _agy_source_home() -> Path:
+        configured = (os.environ.get("TAUCETI_AGY_HOME") or "").strip()
+        return Path(configured) if configured else Path(os.environ.get("HOME", os.path.expanduser("~")))
+
+    def _agy_creds_source(self) -> Path:
+        return self._agy_source_home() / ".gemini" / "antigravity-cli"
+
+    def _agy_fp(self) -> str | None:
+        src = self._agy_creds_source()
+        inst = src / "installation_id"
+        part = None
+        if _safe_exists(inst):
+            try:
+                part = inst.read_text(encoding="utf-8", errors="replace").strip() or None
+            except OSError:
+                part = None
+        tok_part = None
+        tok_data = _as_dict(_read_json_file(src / "antigravity-oauth-token"))
+        email = tok_data.get("id_token_email")
+        if isinstance(email, str) and email:
+            tok_part = email
+        else:
+            access_tok = _as_dict(tok_data.get("token")).get("access_token")
+            if isinstance(access_tok, str) and access_tok:
+                tok_part = self._fingerprint(access_tok)
+        return self._fingerprint(part, tok_part, str(src))
+
+    def _cached_agy(self, fp: str | None) -> tuple[dict, float] | None:
+        entry = self._cached_entry("agy", fp)
+        payload = None if entry is None else entry.get("payload")
+        at = None if entry is None else entry.get("fetched_at")
+        if not isinstance(payload, dict) or not _finite_num(at):
+            return None
+        readings = [
+            r for t in self._agy_target_models() for r in _agy_readings(payload, _agy_quota_group(t), float(at))
+        ]
+        valid_until = _agy_valid_until(readings, float(at))
+        if valid_until is None or time.time() >= valid_until:
+            return None
+        return payload, float(at)
+
+    def _agy_provider(self, readings: list[Reading], model: str, *, now: float | None = None) -> Provider:
+        wins = [_window_from_reading(r, now, "agy") for r in readings]
+        err = None
+        if wins and all(w.status == STATE_ABSENT for w in wins):
+            err = "agy usage response schema unsupported (no session or weekly record)"
+        avail = bool(wins) and all(w.status in (STATUS_UNDER_PACE, STATE_IDLE) for w in wins)
+        return Provider("agy", avail, model if avail else None, wins, err, self._next_eligible(wins, now, "agy"))
+
+    def _agy_from_payload(self, payload: dict, now: float | None = None, *, model: str | None = None) -> Provider:
+        now = time.time() if now is None else now
+        verdicts = [
+            self._agy_provider(_agy_readings(payload, _agy_quota_group(t), now), t, now=now)
+            for t in self._agy_target_models(model)
+        ]
+        blocked = [p for p in verdicts if not p.available]
+        if not blocked:
+            return verdicts[0]
+        if len(blocked) == 1:
+            return blocked[0]
+        # Both groups are blocked: work resumes only once both have room. Keep every group's windows,
+        # so an exhausted group still reads as a hard block when the other is only over pace.
+        frees = [p.next_eligible for p in blocked]
+        return replace(
+            blocked[0],
+            windows=[w for p in blocked for w in p.windows],
+            error=next((p.error for p in blocked if p.error), None),
+            next_eligible=max(frees) if all(frees) else None,
+        )
+
+    def agy(self, *, refresh: bool = False, model: str | None = None) -> Provider:
+        result = self._agy_pass(refresh=refresh, model=model)
+        return self._with_model_refusal("agy", result)
+
+    def _agy_pass(self, *, refresh: bool = False, model: str | None = None) -> Provider:
+        target = model
+        fp = self._agy_fp()
+        self._wait_identities = getattr(self, "_wait_identities", {}) | {"agy": fp}
+        self._usage_token_fps = getattr(self, "_usage_token_fps", {})
+        self._usage_token_fps["agy"] = fp
+        # A credential rejection stands until a successful probe or a different credential (new fp)
+        # clears it: neither a cached reading nor a later telemetry outage may revive old headroom.
+        refusal = self._auth_refusal_path("agy", fp)
+        rejected = _read_json_file(refusal)
+        if isinstance(rejected, dict) and rejected.get("code") == 401:
+            refused = Provider(
+                "agy", False, None, error="agy authentication required (credential rejected; sign in with `agy`)"
+            )
+            if not refresh or self._cooldown("agy", fp)[0] or getattr(self, "_cache_only", False):
+                return refused
+        cached = self._cached_agy(fp)
+        left, cooled_by = self._cooldown("agy", fp)
+        if cached is not None and (left or not refresh):
+            return replace(self._agy_from_payload(cached[0], cached[1], model=target), rate_limited=cooled_by == 429)
+        if left:
+            return self._cooling_provider("agy", left, cooled_by, fp)
+        if getattr(self, "_cache_only", False):
+            raise LocalUsageUnavailable
+        self._usage_attempted = getattr(self, "_usage_attempted", set()) | {"agy"}
+        from .agents import _agy_auth_dir, _parse_agy_token_json, _safe_exists, agy_process_env
+
+        env = agy_process_env(dict(os.environ))
+        env_home = Path(env.get("HOME") or str(self.cfg.home))
+        iso_agy = _agy_auth_dir(env_home)
+        if _safe_exists(iso_agy / ".tauceti-creds-source"):
+            try:
+                seeded = _parse_agy_token_json(
+                    (iso_agy / "antigravity-oauth-token").read_text(encoding="utf-8", errors="replace")
+                )
+            except OSError:
+                seeded = None
+            if seeded is None:
+                # Do not launch `agy -p /usage` in an isolated HOME without a usable token: print mode
+                # triggers an interactive browser OAuth flow and blocks until the 30s timeout kills it.
+                # Nothing is persisted, so the next probe retries seeding (a keyring outage may pass).
+                return Provider(
+                    "agy",
+                    False,
+                    None,
+                    error=(
+                        "agy authentication required (no usable OAuth token in the isolated worker home; "
+                        "seeding from the source login or OS keyring failed; sign in with `agy`)"
+                    ),
+                )
+        raw_cmd = os.environ.get("TAUCETI_AGY_CMD")
+        base = shlex.split(raw_cmd if raw_cmd is not None else AGY_CMD) or ["agy"]
+        observed_at = time.time()
+        try:
+            self.cfg.state.mkdir(parents=True, exist_ok=True)
+            r = subprocess.run(
+                [*base, "-p", "/usage", "--output-format", "json"],
+                cwd=self.cfg.state,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=30,
+            )
+        except FileNotFoundError:
+            return Provider("agy", False, None, error="agy CLI is not on PATH")
+        except (subprocess.TimeoutExpired, OSError) as e:
+            self._start_cooldown("agy", fp, 0, None)
+            still = self._cached_agy(fp)
+            if still is not None:
+                return self._agy_from_payload(still[0], still[1], model=target)
+            return self._telemetry_failure(
+                "agy",
+                fp,
+                f"agy usage probe failed: {e}",
+                retry_after=self._cooldown("agy", fp)[0],
+            )
+        payload = None
+        if r.stdout and r.stdout.strip().startswith("{"):
+            try:
+                payload = json.loads(r.stdout)
+            except ValueError:
+                payload = None
+        status_ok = isinstance(payload, dict) and str(payload.get("status") or "").upper() == "SUCCESS"
+        if r.returncode != 0 or not isinstance(payload, dict) or not status_ok:
+            detail = (
+                (payload.get("error") if isinstance(payload, dict) else None)
+                or r.stderr.strip()
+                or r.stdout.strip()
+                or f"agy /usage exit {r.returncode}"
+            )
+            detail = str(detail).splitlines()[-1][:240]
+            low = detail.lower()
+            if any(
+                tok in low for tok in ("not logged in", "/login", "unauthorized", "401", "authentication", "sign in")
+            ):
+                try:
+                    refusal.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    _write_json_atomic(refusal, {"code": 401})
+                    self._raw_path("agy", fp).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return Provider("agy", False, None, error=f"agy authentication required ({detail})")
+            code = 429 if ("429" in low or "rate limit" in low or "too many requests" in low) else 503
+            self._start_cooldown("agy", fp, code, None)
+            retry_after = self._cooldown("agy", fp)[0] or None
+            still = self._cached_agy(fp)
+            if still is not None:
+                return replace(self._agy_from_payload(still[0], still[1], model=target), rate_limited=code == 429)
+            return self._telemetry_failure(
+                "agy", fp, f"agy usage unavailable ({detail})", code=code, retry_after=retry_after
+            )
+        self._clear_cooldown("agy", fp)
+        try:
+            refusal.unlink(missing_ok=True)
+        except OSError:
+            pass
+        readings = [
+            r for t in self._agy_target_models(target) for r in _agy_readings(payload, _agy_quota_group(t), observed_at)
+        ]
+        valid_until = _agy_valid_until(readings, observed_at)
+        if valid_until is not None:
+            self._store_raw("agy", payload, fp, valid_until, observed_at)
+        return self._agy_from_payload(payload, observed_at, model=target)
+
     # --- selection ---------------------------------------------------------
     def choose(
         self,
@@ -2609,13 +3455,13 @@ class Quota:
         previous: dict | None = None,
         refresh_providers: set[str] | None = None,
     ) -> tuple[str | None, dict]:
-        """Return (agent_to_run_now or None, {codex: Provider, claude: Provider}).
+        """Return (agent_to_run_now or None, {codex: Provider, claude: Provider[, agy: Provider]}).
 
-        forced in {codex, claude}: only that provider counts. None/'auto': codex preferred, opus
-        fallback. Kiro and OpenRouter agents bypass this entirely (handled by the caller).
+        forced in {codex, claude, agy}: only that provider counts. None/'auto': codex preferred,
+        opus fallback (agy stays explicit-only). Kiro and OpenRouter agents bypass this entirely.
 
-        `renew` is passed through to Quota.claude: a caller that is about to act on the answer may
-        renew an expiring access token, an inspection command may not.
+        `renew` is passed through to Quota.codex and Quota.claude: a caller that is about to act on the
+        answer may renew an expiring access token, an inspection command may not.
 
         The loop's wait episode can inspect only changed/due providers, permit
         HTTP only for `fetch`, and force refresh only for `refresh_providers`.
@@ -2625,7 +3471,7 @@ class Quota:
         """
         snap = {}
         for provider in ("codex", "claude") if forced in (None, "auto") else (forced,):
-            if provider not in ("codex", "claude"):
+            if provider not in ("codex", "claude", "agy"):
                 continue
             if inspect is not None and provider not in inspect:
                 # A wait starts with blocked verdicts only. Reusing a restriction
@@ -2645,11 +3491,13 @@ class Quota:
                 elif hasattr(self, "_wait_cache_directory"):
                     self._claude_usage_directory = self._wait_cache_directory
             try:
-                snap[provider] = (
-                    self.codex(refresh=force)
-                    if provider == "codex"
-                    else self.claude(refresh=force, renew=renew and not self._cache_only)
-                )
+                renewing = renew and not self._cache_only
+                if provider == "codex":
+                    snap[provider] = self.codex(refresh=force, renew=renewing)
+                elif provider == "agy":
+                    snap[provider] = self.agy(refresh=force)
+                else:
+                    snap[provider] = self.claude(refresh=force, renew=renewing)
             except LocalUsageUnavailable:
                 snap[provider] = Provider(
                     provider, False, None, error="local usage unavailable; awaiting scheduled refresh"
@@ -2658,10 +3506,13 @@ class Quota:
                 self._cache_only = False
         codex_ok = snap.get("codex") and snap["codex"].available
         opus_ok = snap.get("claude") and snap["claude"].available
+        agy_ok = snap.get("agy") and snap["agy"].available
         if forced == "codex":
             return ("codex" if codex_ok else None), snap
         if forced == "claude":
             return ("claude" if opus_ok else None), snap
+        if forced == "agy":
+            return ("agy" if agy_ok else None), snap
         if codex_ok:
             return "codex", snap
         if opus_ok:
@@ -2746,7 +3597,7 @@ def quota_line(snap: dict, *, markup: bool = True) -> str:
     """One-line quota summary from a {provider: Provider} snapshot. `markup=False` for any destination
     that is not a Rich console: log(), an on-disk log, a runtime-status detail."""
     parts = []
-    for name in ("codex", "claude"):
+    for name in ("codex", "claude", "agy"):
         prov = snap.get(name)
         if prov is None:
             continue

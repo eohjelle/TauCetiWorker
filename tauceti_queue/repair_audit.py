@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from pathlib import Path
@@ -57,6 +58,44 @@ AUDIT_TIMEOUT_SECONDS = 3000  # sandbox-build.sh's liveness budget for the audit
 # with "maximum recursion depth reached" a little under 3,000 elements (v4.37.0-rc1, real
 # TauCeti module names). Half that keeps a margin for longer names and toolchain changes.
 CHANGED_LINT_MODULE_LIMIT = 1500
+# The early changed-module lint (`early_lint`): a prepare's first verification runs the environment lint
+# on the changed modules right after its green build, before the audit, and hands what it finds to the
+# agent's session. On tauchonki2 that lint took 24 to 40 s and peaked at 10 to 14 GB (3 to 4 Dec 2026),
+# so it takes the heavy-check lock, but waits for it only briefly and is stopped well before a timeout
+# could matter: past either limit the verification carries on as without it.
+EARLY_LINT_TIMEOUT_SECONDS = 300
+EARLY_LINT_LOCK_WAIT_SECONDS = 120
+# The early lint imports the whole library, as the whole-library lint does, and still lints only its
+# scope (``lint-env.sh``'s ``LINT_IMPORT_ALL``, TauCetiTools #457; `lint_env_imports_all`). Some verdicts
+# depend on the imports: a `simpNF` or `checkType` check that stops at its heartbeat limit with every
+# module's instances and simp lemmas loaded passes in the scope's own closure. Every finding the early
+# lint missed in tasks 1972 and 1982 (4 Dec 2026) was one: `simpNF` "(deterministic) timeout at
+# `typeclass`" on 3 lemmas in 1972's changed modules and on `inverseCartier_units_inv_smul_ι_D` in 1982's,
+# each costing one more 15-minute verification. A whole-library import needs about one whole-library lint
+# shard's memory (the two shards peaked at 88 GB together, against 12.8 GB for 1982's early lint), which
+# the heavy-check lock already allows for. A pin without the variable lints in the scope's closure.
+IMPORT_ALL_VARIABLE = "LINT_IMPORT_ALL"
+IMPORTED_ALL = re.compile(r"^lint-env: linting \d+ selected module\(s\) with all \d+ modules imported\.$", re.M)
+# The early lint also takes unchanged modules near a changed module that adds a simp attribute: those
+# within this many project import steps of it that declare simp lemmas themselves (`lint_neighbours`).
+# A new simp lemma takes an older one out of simp normal form in the modules it builds on, which the
+# changed modules' own lint never lints: batch 1514's prepare (task 1964, 4 Dec 2026) added a simp lemma
+# in `WalkingAdjunction/Ordinal/BotAction.lean` that broke one in `Ordinal/Mixed.lean` (one step) and one
+# in `WalkingAdjunction/BotOrdinal.lean` (two steps). There, two steps added 620 modules to the 574
+# changed ones; the scope stops at `CHANGED_LINT_MODULE_LIMIT`, nearest modules first.
+EARLY_LINT_NEIGHBOUR_DEPTH = 2
+# The sources are the candidate's: `lint_neighbours` reads at most this much of each, all in linear time,
+# and gives up (the changed modules alone are linted) past this many seconds. It took 0.3 s at task 1964's tip.
+NEIGHBOUR_SOURCE_BYTES = 4 << 20
+NEIGHBOUR_READ_BYTES = 256 << 20  # all sources read together
+NEIGHBOUR_DIFF_BYTES = 256 << 20  # the diff since the base, read line by line
+NEIGHBOUR_LINE_BYTES = 1 << 20  # a longer diff line is read in pieces of this size
+NEIGHBOUR_SECONDS = 30
+# The openers of a simp attribute: `@[simp]`, `@[simps]`, `@[reassoc (attr := simp)]`, `attribute [simp] ...`
+# (`has_simp_attribute`). Only the attribute's first line is read.
+ATTRIBUTE_OPENER = re.compile(r"@\[|\battribute[ \t]*\[")
+SIMP_WORD = re.compile(r"\bsimps?\b")
+PROJECT_MODULE = re.compile(r"TauCeti(?:\.[A-Za-z_][A-Za-z0-9_']*)+")
 DRIVER_FAILURE = "LINT-ENV: FAIL \u2014 driver failure"  # lint-env.sh's fail() line for its own drivers
 # Driver processes for the whole-library lint (lint-env.sh's LINT_SHARDS; scoped lints ignore it).
 # Each imports the whole library and lints every second declaration. On chungus2 two shards took
@@ -71,6 +110,22 @@ LINT_SHARDS = "2"
 # LINT_ENV_INPUTS reads them from there instead of generating them under the candidate-writable
 # ``$TMPDIR`` (``.lake/tmp`` in the sandbox), where code the docstring scan runs could shrink them.
 LINT_PREPARE_OPTION = "--prepare"
+# ``lint-env.sh --docscan-only`` (decision 292, option C) runs only the whole-library lint's docstring
+# scan and ``@[nolint]`` ratchet, and with LINT_DOCSCAN_SAVE writes the scan's output to a file when it
+# passes; a whole-library run given that file, sealed, in LINT_DOCSCAN_RESULT validates it again and
+# reads it instead of scanning. The first stage runs it when its own lint is the changed-only one, so a
+# docstring finding comes with the other first-stage findings and the second stage does not spend the
+# scan's minutes (78 s on tauchonki2). A pin without the option runs the scan in the second stage.
+# Validation cannot authenticate the saved file (candidate code the scan started can outlive it and
+# rewrite the file keeping every tally), so the worker reads the scan's stdout through a pipe, takes the
+# file only when its SHA-256 equals the one digest line there, and copies it to a directory the scan's
+# job never saw. A lint that rejects the copy (``DOCSCAN_REJECTED``) runs again with its own scan.
+DOCSCAN_OPTION = "--docscan-only"
+DOCSCAN_DIR = "docscan"  # under the check's verifier directory, writable only by the scan's own job
+DOCSCAN_SEALED_DIR = "docscan-sealed"  # made after that job ended, for the copy the lint reads
+DOCSCAN_FILE = "docscan.txt"
+DOCSCAN_DIGEST = re.compile(r"^LINT-ENV-DOCSCAN-SHA256 ([0-9a-f]{64})$", re.M)
+DOCSCAN_REJECTED = "driver failure: the saved docstring scan was rejected"
 MODULE_PATH = re.compile(r"^TauCeti(/[A-Za-z_][A-Za-z0-9_']*)+\.lean$")
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -90,6 +145,10 @@ HEAVY_LOCK_VARIABLE = "TAUCETI_QUEUE_HEAVY_CHECK_LOCK"
 HEAVY_LOCK_FILE = "heavy-checks.lock"
 HEAVY_LOCK_POLL_SECONDS = 5.0
 HEAVY_LOCK_REPORT_SECONDS = 300.0
+# Beside the lock: priority waiters hold a shared flock on it while they wait (`heavy_lock`).
+HEAVY_LOCK_WAITERS_SUFFIX = ".priority"
+HEAVY_LOCK_PROBES = 3
+HEAVY_LOCK_PROBE_INTERVAL = 0.05
 
 
 class Unavailable(RuntimeError):
@@ -98,6 +157,10 @@ class Unavailable(RuntimeError):
 
 class Cancelled(Unavailable):
     """The task was cancelled (stopped, or its claim lost) while waiting for the heavy-check lock."""
+
+
+class LockBusy(Unavailable):
+    """Another worker held the heavy-check lock for longer than the caller would wait (``max_wait``)."""
 
 
 def enabled(environ: dict | None = None) -> bool:
@@ -117,11 +180,14 @@ def write_settings(
     lake: tuple[str, ...] = ("lake",),
     logdir: Path | None = None,
     policy_commit: str | None = None,
+    priority: bool = False,
 ) -> Path:
     """``.tauceti-repair/audit.json``: the base the lint scope is taken against, where the TauCetiTools
     checkouts live and the Lake command, for ``.tauceti-repair/build``; and the ``policy_commit``
     (the queue's canonical commit when the task was claimed) whose ``tauceti.toml`` and ``scripts/``
-    the checks take their TauCetiTools pin and policy files from, as staging takes them from ``main``."""
+    the checks take their TauCetiTools pin and policy files from, as staging takes them from ``main``;
+    and ``priority``, the task's for the heavy-check lock (`heavy_lock`). The agent can edit the file, so
+    at worst it moves its own checks ahead in the lock's queue: the lock still runs one at a time."""
     path = worktree / repair_tools.TOOLS_DIR / SETTINGS_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     settings = {"base": base, "tools_root": str(tools_root), "lake": list(lake)}
@@ -129,6 +195,8 @@ def write_settings(
         settings["logdir"] = str(logdir)
     if policy_commit and SHA.match(policy_commit):
         settings["policy_commit"] = policy_commit
+    if priority:
+        settings["priority"] = True
     path.write_text(json.dumps(settings))
     return path
 
@@ -296,13 +364,18 @@ def _sandboxed(
     ro_binds: tuple[Path, ...] = (),
     rw_binds: tuple[Path, ...] = (),
     cap_jobs: bool = True,
+    pipe_output: bool = False,
+    read_only_root_build: bool = False,
+    cancel=None,
 ) -> dict:
     """``argv`` in the build sandbox with ``extra`` set inside it; output to ``log``. ``ro_binds`` and
     ``rw_binds`` are host directories outside the worktree made visible inside it, read-only or writable,
     at the same paths (the verifier's own directories). Builds keep the repair Lean job cap; the audit
     and lint drivers pass ``cap_jobs=False`` (decision 219, option B): ``lint-env.sh`` picks its shards'
     threads itself (16 unless ``LEAN_NUM_THREADS`` says otherwise), and the heavy-check lock, not the
-    cap, bounds those checks' memory."""
+    cap, bounds those checks' memory. With ``pipe_output`` the output reaches the log through a pipe and
+    ``output`` is what came through it: code in the sandbox can add to a pipe, never rewrite it, while the
+    log file's descriptor would let it truncate the log."""
     extra = {k: str(v) for k, v in (extra or {}).items()}
     run_env = {**env, **extra}
     wrapped = repair_sandbox.sandboxed_lake(
@@ -316,9 +389,11 @@ def _sandboxed(
         ]
         binds += [arg for path in rw_binds for arg in ("--bind", str(Path(path).resolve()), str(Path(path).resolve()))]
         wrapped[at:at] = binds
-    if read_only_build and not repair_sandbox.disabled():
+    if (read_only_build or read_only_root_build) and not repair_sandbox.disabled():
+        # ``read_only_root_build``: only the worktree's own build outputs, leaving the packages' writable.
         boundary = wrapped.index("--")
-        for build in [worktree / ".lake/build", *worktree.glob(".lake/packages/*/.lake/build")]:
+        packages = [] if not read_only_build else list(worktree.glob(".lake/packages/*/.lake/build"))
+        for build in [worktree / ".lake/build", *packages]:
             if build.is_dir():
                 wrapped[boundary:boundary] = ["--ro-bind", str(build.resolve()), str(build.resolve())]
                 boundary += 3
@@ -330,13 +405,31 @@ def _sandboxed(
         handle.write(f"$ {' '.join(str(a) for a in argv)}\n".encode())
         handle.flush()
         start = handle.tell()
+        captured = bytearray()
         try:
             with subprocess.Popen(
-                wrapped, cwd=worktree, env=run_env, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True
+                wrapped,
+                cwd=worktree,
+                env=run_env,
+                stdout=subprocess.PIPE if pipe_output else handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
             ) as proc:
+                pump = None
+                if pipe_output:
+
+                    def copy() -> None:
+                        for chunk in iter(lambda: proc.stdout.read1(1 << 16), b""):
+                            captured.extend(chunk)
+                            handle.write(chunk)
+
+                    pump = threading.Thread(target=copy, name="sandboxed-output", daemon=True)
+                    pump.start()
                 try:
                     while True:
                         peak = max(peak, process_tree_rss(proc.pid))
+                        if cancel is not None and cancel.is_set():
+                            raise subprocess.TimeoutExpired(wrapped, 0)  # stopped: killed below like a timeout
                         if timeout is not None and time.monotonic() - started >= timeout:
                             raise subprocess.TimeoutExpired(wrapped, timeout)
                         try:
@@ -349,14 +442,19 @@ def _sandboxed(
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait()
+                    if pump is not None:
+                        pump.join(30)  # the sandbox's end closes the pipe; unsandboxed, a stray child may not
         except subprocess.TimeoutExpired:
             rc = 124
         except OSError as error:
             handle.write(f"{error}\n".encode())
             rc = 127
-    with log.open("rb") as handle:
-        handle.seek(start)
-        output = handle.read().decode("utf-8", errors="replace")
+    if pipe_output:
+        output = bytes(captured).decode("utf-8", errors="replace")
+    else:
+        with log.open("rb") as handle:
+            handle.seek(start)
+            output = handle.read().decode("utf-8", errors="replace")
     return {
         "rc": rc,
         "sampled_peak_rss_bytes": peak,
@@ -405,21 +503,90 @@ def _say(message: str) -> None:
     print(f"[repair-audit] {message}", flush=True)
 
 
+class HeavyLock:
+    """The held heavy-check lock, as `heavy_lock` yields it. `yield_to_priority` lets a priority waiter
+    run between two of the holder's phases."""
+
+    def __init__(self, descriptor=None, waiters=None, acquire=None, info: dict | None = None):
+        self._descriptor = descriptor
+        self._waiters = waiters
+        self._acquire = acquire
+        self._info = info if info is not None else {}
+
+    def priority_waiting(self) -> bool:
+        """Whether a priority task waits for the lock (`heavy_lock`'s ``priority``). False when this holder
+        is one itself, or when there is no lock or no waiter file to tell."""
+        if self._descriptor is None or self._waiters is None or self._info.get("priority"):
+            return False
+        # A waiter without priority holds the file exclusively for the two system calls of an attempt
+        # (`heavy_lock`'s ``take``); only a registered priority waiter keeps it from us for longer.
+        for _ in range(HEAVY_LOCK_PROBES):
+            try:
+                fcntl.flock(self._waiters, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(HEAVY_LOCK_PROBE_INTERVAL)
+                continue
+            except OSError:
+                return False
+            fcntl.flock(self._waiters, fcntl.LOCK_UN)
+            return False
+        return True
+
+    def yield_to_priority(self, phase: str) -> bool:
+        """Between two phases of a holder without priority: when a priority task waits, release the lock
+        and wait to take it again (as `heavy_lock` waits; `Cancelled` when cancelled meanwhile), so that
+        task runs its checks first. The next phase starts only once this worker holds the lock again, so
+        still one worker at a time runs heavy checks. Whether it yielded."""
+        if not self.priority_waiting():
+            return False
+        fcntl.flock(self._descriptor, fcntl.LOCK_UN)
+        _say(f"released {self._info['path']} before {phase}: a task on the queue's critical path waits for it")
+        yielded = {"phase": phase}
+        self._info.setdefault("yielded", []).append(yielded)
+        self._acquire(yielded)
+        return True
+
+
+def _heavy_lock_waiters(path: Path):
+    """The descriptor of the file beside the lock where priority waiters register (a shared flock while
+    they wait), or None when it cannot be opened: then nobody has priority, as before it existed."""
+    try:
+        return os.open(
+            path.with_name(path.name + HEAVY_LOCK_WAITERS_SUFFIX),
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+    except OSError:
+        return None
+
+
 @contextlib.contextmanager
-def heavy_lock(env: dict, record: dict, logdir: Path, cancel=None):
+def heavy_lock(
+    env: dict, record: dict, logdir: Path, cancel=None, max_wait: float | None = None, *, priority: bool = False
+):
     """Hold the host-wide heavy-check lock (``heavy_lock_path``) for the block, waiting for as long as
-    another worker holds it, or until ``cancel`` (an event) is set, which raises `Cancelled`.
+    another worker holds it, or until ``cancel`` (an event) is set, which raises `Cancelled`, or for at
+    most ``max_wait`` seconds when given, which raises `LockBusy`. Yields a `HeavyLock`.
     ``record["heavy_lock"]`` gets its path, the seconds waited and held, and the wait is printed to the
     worker's log when it starts, every few minutes and when it ends, and written to
     ``logdir/heavy-lock-wait.json`` while it lasts, so a waiting task is visible. A lock file that
     cannot be opened is logged and recorded, and the checks run without it: a broken lock path must
-    not stop every repair."""
+    not stop every repair.
+
+    A ``priority`` waiter (a task on the queue's critical path, ``repair_task.heavy_check_priority``)
+    holds a shared flock on the waiters file beside the lock while it waits. A waiter without priority
+    takes the lock only while it can take that file exclusively, so it never starts its checks ahead of
+    a waiting priority task, and a holder without priority releases the lock between its phases for one
+    (`HeavyLock.yield_to_priority`). A running check is never stopped for it. When the waiters file
+    cannot be opened, every waiter is treated alike, as before."""
     path = heavy_lock_path(env)
     if path is None:
         record["heavy_lock"] = {"skipped": "no lock path"}
-        yield
+        yield HeavyLock()
         return
     info: dict = {"path": str(path)}
+    if priority:
+        info["priority"] = True
     record["heavy_lock"] = info
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -427,28 +594,66 @@ def heavy_lock(env: dict, record: dict, logdir: Path, cancel=None):
     except OSError as error:
         info["skipped"] = f"cannot open the lock: {error}"
         _say(f"heavy checks run without the host lock: {info['skipped']}")
-        yield
+        yield HeavyLock()
         return
+    waiters = _heavy_lock_waiters(path)
     marker = logdir / "heavy-lock-wait.json"
-    try:
-        waited_from = time.monotonic()
-        waiting = False
-        reported = waited_from
-        while True:
+
+    def take() -> bool:
+        if waiters is None or priority:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
+                return True
             except BlockingIOError:
+                return False
+        # Holding the waiters file exclusively while taking the lock: a priority waiter that registers
+        # meanwhile waits for this attempt, and a registered one makes it fail.
+        try:
+            fcntl.flock(waiters, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        finally:
+            fcntl.flock(waiters, fcntl.LOCK_UN)
+
+    def acquire(slot: dict, limit: float | None = None) -> None:
+        """Wait for the lock as the docstring says; ``slot["waited_seconds"]`` is the wait."""
+        waited_from = time.monotonic()
+        waiting = False
+        registered = False
+        reported = waited_from
+        try:
+            while True:
+                if priority and waiters is not None and not registered:
+                    # Fails only during another waiter's attempt, which lasts two system calls.
+                    with contextlib.suppress(BlockingIOError):
+                        fcntl.flock(waiters, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        registered = True
+                if take():
+                    break
                 now = time.monotonic()
                 if cancel is not None and cancel.is_set():
-                    info["waited_seconds"] = round(now - waited_from, 1)
+                    slot["waited_seconds"] = round(now - waited_from, 1)
                     _say(f"stopped waiting for {path}: the task was cancelled")
                     with contextlib.suppress(OSError):
                         marker.unlink(missing_ok=True)
                     raise Cancelled(f"cancelled while waiting for the heavy-check lock {path}") from None
+                if limit is not None and now - waited_from >= limit:
+                    slot["waited_seconds"] = round(now - waited_from, 1)
+                    _say(f"stopped waiting for {path} after {slot['waited_seconds']}s")
+                    with contextlib.suppress(OSError):
+                        marker.unlink(missing_ok=True)
+                    raise LockBusy(f"the heavy-check lock {path} was still held after {round(limit)}s") from None
                 if not waiting:
                     waiting = True
-                    _say(f"waiting for {path}: another repair worker is running its heavy checks")
+                    _say(
+                        f"waiting for {path}: another repair worker is running its heavy checks"
+                        + (" (this task has priority)" if registered else "")
+                    )
                     with contextlib.suppress(OSError):
                         logdir.mkdir(parents=True, exist_ok=True)
                         marker.write_text(json.dumps({"path": str(path), "since": time.time()}) + "\n")
@@ -459,22 +664,32 @@ def heavy_lock(env: dict, record: dict, logdir: Path, cancel=None):
                     cancel.wait(HEAVY_LOCK_POLL_SECONDS)
                 else:
                     time.sleep(HEAVY_LOCK_POLL_SECONDS)
-        info["waited_seconds"] = round(time.monotonic() - waited_from, 1)
+        finally:
+            if registered:
+                fcntl.flock(waiters, fcntl.LOCK_UN)
+        slot["waited_seconds"] = round(time.monotonic() - waited_from, 1)
         if waiting:
-            _say(f"took {path} after waiting {info['waited_seconds']}s")
+            _say(f"took {path} after waiting {slot['waited_seconds']}s")
             with contextlib.suppress(OSError):
                 marker.unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             os.ftruncate(descriptor, 0)
             os.write(descriptor, f"{os.getpid()}\n".encode())
+
+    try:
+        acquire(info, max_wait)
         held_from = time.monotonic()
+        handle = HeavyLock(descriptor, waiters, acquire, info)
         try:
-            yield
+            yield handle
         finally:
-            info["held_seconds"] = round(time.monotonic() - held_from, 1)
+            rewaited = sum(y.get("waited_seconds") or 0 for y in info.get("yielded", []))
+            info["held_seconds"] = round(time.monotonic() - held_from - rewaited, 1)
             fcntl.flock(descriptor, fcntl.LOCK_UN)
     finally:
         os.close(descriptor)
+        if waiters is not None:
+            os.close(waiters)
 
 
 def _driver_key(worktree: Path, ref: str) -> str:
@@ -684,6 +899,121 @@ def remove_tree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def pinned_scripts(worktree: Path, tools_root: Path, verifier: Path, record: dict) -> tuple[Path, str]:
+    """The pinned TauCetiTools scripts with the policy files, materialized into ``verifier/scripts``, and
+    the pin's exact commit; ``record`` gets the pin, the policy commit and the timings. The pin and policy
+    files come from the task's policy commit (`main`), as staging takes them, when the controller named
+    one; otherwise, and when it cannot be read, from the worktree. Raises ``Unavailable``."""
+    setup_started = time.monotonic()
+    source = worktree
+    policy_commit = (read_settings(worktree) or {}).get("policy_commit")
+    if policy_commit:
+        try:
+            source = policy_tree(worktree, policy_commit, tools_root)
+            record["policy_commit"] = policy_commit
+        except Unavailable as error:
+            record["policy_error"] = str(error)
+    try:
+        repo, ref = tools_pin(source)
+        record["tools"] = f"{repo}@{ref}"
+        checkout = tools_checkout(tools_root, repo, ref)
+        ref = checkout.name  # the exact commit, which keys the compiled drivers
+        record["tools_commit"] = f"{repo}@{ref}"
+        record["tools_seconds"] = round(time.monotonic() - setup_started, 3)
+        materialize_started = time.monotonic()
+        scripts = materialize(checkout, source, verifier / "scripts")
+    finally:
+        if source != worktree:
+            shutil.rmtree(source, ignore_errors=True)
+    record["materialize_seconds"] = round(time.monotonic() - materialize_started, 3)
+    return scripts, ref
+
+
+def source_lint_jobs(worktree: Path, scripts: Path) -> list[tuple]:
+    """The style lint and the dot-notation lint, as `_check`'s jobs: both read only the source text (and
+    Mathlib's), so they need no build of the candidate. The style lint may build Mathlib's lint-style
+    executable, so its build outputs stay writable."""
+    project = {"TAUCETI_PROJECT_ROOT": worktree, "TAUCETI_TRUSTED_SCRIPTS": scripts, "LINT_CHANGED_ONLY": "0"}
+    dot_notation = [
+        "python3",
+        scripts / "lint-dot-notation.py",
+        "--baseline",
+        scripts / "lint-dot-notation-baseline.txt",
+    ]
+    dot_notation += ["--mathlib-root", ".lake/packages/mathlib/Mathlib", "--source-root", "TauCeti"]
+    return [
+        ("style_lint", "lint", ["bash", scripts / "lint-style.sh"], project, "lint-style.log", False),
+        ("dot_notation", "lint", dot_notation, None, "lint-dot-notation.log", False),
+    ]
+
+
+SESSION_LOG_PREFIX = "session-"  # the session-start lints' logs, beside the checks' own
+
+
+def source_lints(
+    worktree: Path, env: dict, *, tools_root: Path, logdir: Path, timeout: float | None = None, cancel=None
+) -> dict:
+    """The style and dot-notation lints of the checks, run on the chain as the agent's session starts
+    (decision 292, option D), so the agent sees their findings while the build streams rather than after
+    its first check run. They need no build, take no lock (the streaming build holds the build lock, and
+    the heavy-check lock is for the import-heavy checks) and run in the sandbox with the checks' pinned
+    scripts. The record has ``check``'s shape: ``status`` (``passed``, ``failed`` with ``diagnostics``,
+    or ``unavailable`` with ``reason``) and one entry per lint. The checks still run both lints.
+
+    Only located findings (a module named) are ``diagnostics``: a lint that failed to run while the build
+    streams is no source finding (``errors`` counts them), and the checks run it again. The worktree's own
+    build outputs are read-only to both: the style lint may build Mathlib's lint-style executable in the
+    packages, but never touches what the streaming build writes. ``cancel`` (an event) stops them."""
+    started = time.monotonic()
+    record: dict = {"status": "passed", "diagnostics": []}
+    verifier_root = tools_root / VERIFIER_DIR
+    try:
+        verifier_root.mkdir(parents=True, exist_ok=True)
+        verifier = Path(tempfile.mkdtemp(prefix="source-lints-", dir=verifier_root))
+    except OSError as error:
+        return record | {"status": "unavailable", "reason": str(error)}
+    try:
+        try:
+            scripts, _ = pinned_scripts(worktree, tools_root, verifier, record)
+        except (Unavailable, OSError, subprocess.SubprocessError) as error:
+            record.update(status="unavailable", reason=str(error), seconds=round(time.monotonic() - started, 1))
+            return record
+        jobs = source_lint_jobs(worktree, scripts)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = [
+                pool.submit(
+                    _sandboxed,
+                    argv,
+                    worktree,
+                    env,
+                    extra,
+                    logdir / (SESSION_LOG_PREFIX + log),
+                    timeout,
+                    read_only_root_build=True,
+                    ro_binds=(verifier,),
+                    cap_jobs=True,
+                    cancel=cancel,
+                )
+                for _, _, argv, extra, log, read_only in jobs
+            ]
+            runs = {job[0]: future.result() for job, future in zip(jobs, futures, strict=True)}
+        for name, kind, _, _, log, _ in jobs:
+            found = findings_of(kind, log.removesuffix(".log"), runs[name])
+            located = [f for f in found if f.get("module")]
+            record[name] = {k: v for k, v in runs[name].items() if k != "output"} | {"findings": len(located)}
+            if len(located) < len(found):
+                record[name]["errors"] = len(found) - len(located)
+            record["diagnostics"] += located
+    except (repair_sandbox.SandboxUnavailable, OSError) as error:
+        record.update(status="unavailable", reason=str(error), seconds=round(time.monotonic() - started, 1))
+        return record
+    finally:
+        remove_tree(verifier)
+    record["status"] = "failed" if record["diagnostics"] else "passed"
+    record["seconds"] = round(time.monotonic() - started, 1)
+    return record
+
+
 def changed_modules(worktree: Path, base: str) -> list[str]:
     """``lint-scope.sh``'s module list: the TauCeti modules changed between ``base`` and HEAD (no rename
     detection, deletions left out)."""
@@ -696,6 +1026,161 @@ def changed_modules(worktree: Path, base: str) -> list[str]:
         raise Unavailable(f"the lint scope: git diff {base[:12]} HEAD: {_tail(proc.stderr)}")
     files = [f for f in proc.stdout.split("\0") if MODULE_PATH.match(f)]
     return sorted({f[: -len(".lean")].replace("/", ".") for f in files})
+
+
+def has_simp_attribute(text: str) -> bool:
+    """Whether a line of ``text`` opens an attribute list naming ``simp`` or ``simps`` before it closes.
+    Linear in ``text``: each ``]``-delimited stretch of a line is searched once, from its first opener."""
+    for line in text.splitlines():
+        for stretch in line.split("]"):
+            opener = ATTRIBUTE_OPENER.search(stretch)
+            if opener and SIMP_WORD.search(stretch, opener.end()):
+                return True
+    return False
+
+
+def header_imports(text: str) -> list[str]:
+    """The TauCeti modules a Lean file's header imports: its leading ``module``, ``prelude`` and
+    ``[public] [meta] import [all] M`` commands, past comments (nested ``/- -/`` and ``--``), up to the
+    first other token."""
+    found: list[str] = []
+    i, n = 0, len(text)
+    expect_module = False
+    while i < n:
+        if text[i].isspace():
+            i += 1
+        elif text.startswith("--", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end + 1
+        elif text.startswith("/-", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/-", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("-/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        else:
+            j = i
+            while j < n and not text[j].isspace() and not text.startswith("--", j) and not text.startswith("/-", j):
+                j += 1
+            token, i = text[i:j], j
+            if expect_module:
+                if token == "all":
+                    continue
+                if PROJECT_MODULE.fullmatch(token):
+                    found.append(token)
+                expect_module = False
+            elif token == "import":
+                expect_module = True
+            elif token not in ("module", "prelude", "public", "meta"):
+                break
+    return found
+
+
+def _simp_seeds(worktree: Path, base: str, changed: set[str], deadline: float) -> list[str]:
+    """The ``changed`` modules whose diff since ``base`` adds a line with a simp attribute, reading the
+    diff line by line within ``NEIGHBOUR_DIFF_BYTES`` and ``deadline``. Raises ``Unavailable``."""
+    argv = ["git", "-C", str(worktree), "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"]
+    argv += ["-U0", "--diff-filter=d", base, "HEAD", "--", "TauCeti"]
+    seeds: set[str] = set()
+    read = 0
+    try:
+        with tempfile.TemporaryFile() as stderr, subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=stderr) as proc:
+            # A git that stays silent past the deadline is killed, which ends the reads below.
+            watchdog = threading.Timer(max(0.0, deadline - time.monotonic()), proc.kill)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                current = None
+                while chunk := proc.stdout.readline(NEIGHBOUR_LINE_BYTES):
+                    read += len(chunk)
+                    if read > NEIGHBOUR_DIFF_BYTES or time.monotonic() > deadline:
+                        raise Unavailable(
+                            f"the lint neighbours: the diff since {base[:12]} is over {NEIGHBOUR_DIFF_BYTES} bytes "
+                            f"or took over {NEIGHBOUR_SECONDS}s"
+                        )
+                    line = chunk.decode(errors="replace")
+                    if line.startswith("+++ "):
+                        path = line[4:].rstrip("\n").removeprefix("b/")
+                        current = path[: -len(".lean")].replace("/", ".") if MODULE_PATH.match(path) else None
+                    elif current in changed and current not in seeds and line.startswith("+"):
+                        if has_simp_attribute(line[1:]):
+                            seeds.add(current)
+            finally:
+                watchdog.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+            if time.monotonic() > deadline:
+                raise Unavailable(f"the lint neighbours: git diff took over {NEIGHBOUR_SECONDS}s")
+            if proc.returncode != 0:
+                stderr.seek(0)
+                message = _tail(stderr.read(1 << 16).decode(errors="replace"))
+                raise Unavailable(f"the lint neighbours: git diff {base[:12]} HEAD: {message}")
+    except OSError as error:
+        raise Unavailable(f"the lint neighbours: git diff {base[:12]} HEAD: {error}") from None
+    return sorted(seeds)
+
+
+def lint_neighbours(worktree: Path, base: str, modules: list[str], limit: int) -> list[str]:
+    """Unchanged TauCeti modules for the early lint to take beside the changed ``modules``: those at most
+    ``EARLY_LINT_NEIGHBOUR_DEPTH`` project import steps (through changed modules or not) from a changed
+    module whose diff since ``base`` adds a simp attribute, that declare simp lemmas themselves
+    (`has_simp_attribute`), nearest first and in name order, at most ``limit``. Reads the checked-out
+    sources, at most ``NEIGHBOUR_SOURCE_BYTES`` of each and ``NEIGHBOUR_READ_BYTES`` in all, and keeps only
+    their imports and whether they declare simp lemmas; a module without a source is skipped. Raises
+    ``Unavailable`` when git fails or a budget, or ``NEIGHBOUR_SECONDS``, runs out."""
+    if limit <= 0:
+        return []
+    deadline = time.monotonic() + NEIGHBOUR_SECONDS
+    changed = set(modules)
+    seeds = _simp_seeds(worktree, base, changed, deadline)
+    facts: dict[str, tuple[list[str], bool] | None] = {}
+    budget = [NEIGHBOUR_READ_BYTES]
+
+    def fact(module: str) -> tuple[list[str], bool] | None:
+        """The module's header imports and whether it declares simp lemmas, or None without a source."""
+        if module not in facts:
+            if time.monotonic() > deadline:
+                raise Unavailable(f"the lint neighbours took longer than {NEIGHBOUR_SECONDS}s")
+            path = worktree / (module.replace(".", "/") + ".lean")
+            facts[module] = None
+            try:
+                if path.is_file() and not path.is_symlink():
+                    with path.open("rb") as handle:
+                        data = handle.read(min(NEIGHBOUR_SOURCE_BYTES, budget[0] + 1))
+                    budget[0] -= len(data)
+                    if budget[0] < 0:
+                        raise Unavailable(f"the lint neighbours read over {NEIGHBOUR_READ_BYTES} bytes")
+                    text = data.decode(errors="replace")
+                    facts[module] = (header_imports(text), has_simp_attribute(text))
+            except OSError:
+                pass
+        return facts[module]
+
+    found: list[str] = []
+    seen = set(seeds)
+    frontier = seeds
+    for _ in range(EARLY_LINT_NEIGHBOUR_DEPTH):
+        step: set[str] = set()
+        for module in frontier:
+            for imported in (fact(module) or ([], False))[0]:
+                if imported not in seen:
+                    seen.add(imported)
+                    step.add(imported)
+        frontier = []
+        for module in sorted(step):
+            known = fact(module)
+            if known is None:
+                continue
+            frontier.append(module)
+            if module not in changed and known[1]:
+                found.append(module)
+                if len(found) >= limit:
+                    return found
+    return found
 
 
 def findings_of(kind: str, name: str, run: dict) -> list[dict]:
@@ -728,6 +1213,7 @@ def check(
     lake: tuple[str, ...] = ("lake",),
     timeout: float | None = None,
     cancel=None,
+    priority: bool = False,
 ) -> dict:
     """Staging's checks over the environment already built in ``worktree``, all at once; the caller
     holds the build lock. These are the audit driver (import, duplicates, axioms), the module-system
@@ -735,8 +1221,10 @@ def check(
     the modules changed since ``base`` first and the whole library once nothing else is found, so
     ``lint.scope`` is ``changed`` only on a failed round. ``status`` is ``passed``, ``failed``
     (``diagnostics`` lists every check's findings in the controller's shape) or ``unavailable``
-    (``reason``). ``cancel``, an event, ends a wait for the host-wide heavy-check lock (`heavy_lock`)
-    with ``unavailable`` and ``cancelled`` set."""
+    (``reason``). ``cancel``, an event, ends a wait for the host-wide heavy-check lock (`heavy_lock`),
+    or stops the running checks, with ``unavailable`` and ``cancelled`` set: the task is stopped or its
+    claim lost, so nobody reads their result. ``priority`` is `heavy_lock`'s: without it the check
+    releases the lock to a waiting priority task before the whole-library lint, then waits for it again."""
     verifier_root = tools_root / VERIFIER_DIR
     verifier_root.mkdir(parents=True, exist_ok=True)
     verifier = Path(tempfile.mkdtemp(prefix="check-", dir=verifier_root))
@@ -751,6 +1239,7 @@ def check(
             timeout=timeout,
             verifier=verifier,
             cancel=cancel,
+            priority=priority,
         )
     finally:
         remove_tree(verifier)
@@ -767,6 +1256,7 @@ def _check(
     timeout: float | None,
     verifier: Path,
     cancel=None,
+    priority: bool = False,
 ) -> dict:
     """`check`, with ``verifier`` the host-only directory for this check's scripts and scope files."""
     started = time.monotonic()
@@ -777,32 +1267,9 @@ def _check(
     if work.is_symlink():
         work.unlink()
     work.mkdir(parents=True, exist_ok=True)
-    setup_started = time.monotonic()
     record["sandbox"] = not repair_sandbox.disabled(env)
     try:
-        # The pin and policy files come from the task's policy commit (`main`), as staging takes them,
-        # when the controller named one; otherwise, and when it cannot be read, from the worktree.
-        source = worktree
-        policy_commit = (read_settings(worktree) or {}).get("policy_commit")
-        if policy_commit:
-            try:
-                source = policy_tree(worktree, policy_commit, tools_root)
-                record["policy_commit"] = policy_commit
-            except Unavailable as error:
-                record["policy_error"] = str(error)
-        try:
-            repo, ref = tools_pin(source)
-            record["tools"] = f"{repo}@{ref}"
-            checkout = tools_checkout(tools_root, repo, ref)
-            ref = checkout.name  # the exact commit, which keys the compiled drivers
-            record["tools_commit"] = f"{repo}@{ref}"
-            record["tools_seconds"] = round(time.monotonic() - setup_started, 3)
-            materialize_started = time.monotonic()
-            scripts = materialize(checkout, source, verifier / "scripts")
-        finally:
-            if source != worktree:
-                shutil.rmtree(source, ignore_errors=True)
-        record["materialize_seconds"] = round(time.monotonic() - materialize_started, 3)
+        scripts, ref = pinned_scripts(worktree, tools_root, verifier, record)
         # The first lint covers the changed modules (staging's PR preflight scope). It misses findings
         # in unchanged declarations, such as a new simp lemma breaking an old one's simp normal form,
         # so a round that finds nothing ends with the whole-library lint below.
@@ -886,15 +1353,7 @@ def _check(
         lint_env.pop("LINT_ENV_INPUTS", None)
         if changed_inputs is not None:
             lint_env["LINT_ENV_INPUTS"] = changed_inputs
-    dot_notation = [
-        "python3",
-        scripts / "lint-dot-notation.py",
-        "--baseline",
-        scripts / "lint-dot-notation-baseline.txt",
-    ]
-    dot_notation += ["--mathlib-root", ".lake/packages/mathlib/Mathlib", "--source-root", "TauCeti"]
-    # (record key, finding kind, argv, sandbox environment, log, build outputs read-only). The
-    # style lint may build Mathlib's lint-style executable, so its build outputs stay writable.
+    # (record key, finding kind, argv, sandbox environment, log, build outputs read-only).
     jobs = [
         (
             "audit",
@@ -913,13 +1372,27 @@ def _check(
             "module-system.log",
             True,
         ),
-        ("style_lint", "lint", ["bash", scripts / "lint-style.sh"], project, "lint-style.log", False),
-        ("dot_notation", "lint", dot_notation, None, "lint-dot-notation.log", False),
+        *source_lint_jobs(worktree, scripts),
     ]
+    # The whole-library docstring scan joins the first stage when that stage's lint is the changed-only
+    # one (with the whole-library lint there, its own scan already runs in it). Measured on chungus2 over
+    # TauCeti main (2 Dec 2026, 53,511 modules): 29.5 GB peak RSS, of which under 1 GB is anonymous memory;
+    # the rest is the mapped build outputs: page cache, shared with every check that maps the same files and
+    # reclaimable. So it adds about 1 GB of committed memory to the stage, which stays below the
+    # whole-library lint's peak.
+    docscan_dir = None
+    if (
+        scope_file is not None
+        and full_inputs is not None
+        and DOCSCAN_OPTION in (scripts / "lint-env.sh").read_text(errors="replace")
+    ):
+        docscan_dir = verifier / DOCSCAN_DIR
+        docscan_dir.mkdir()
+    docscan_reused = False
     # The audit and the lints together, then the whole-library lint: one worker on the host at a time.
     try:
-        with heavy_lock(env, record, logdir, cancel):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        with heavy_lock(env, record, logdir, cancel, priority=priority) as held:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs) + 1) as pool:
                 futures = [
                     pool.submit(
                         _sandboxed,
@@ -932,16 +1405,39 @@ def _check(
                         read_only_build=read_only,
                         ro_binds=(verifier, drivers),
                         cap_jobs=False,
+                        cancel=cancel,
                     )
                     for _, _, argv, extra, log, read_only in jobs
                 ]
+                docscan_future = None
+                if docscan_dir is not None:
+                    docscan_future = pool.submit(
+                        _sandboxed,
+                        ["bash", scripts / "lint-env.sh", DOCSCAN_OPTION],
+                        worktree,
+                        env,
+                        {**full_lint_env, "LINT_DOCSCAN_SAVE": docscan_dir / DOCSCAN_FILE},
+                        logdir / "lint-env-docscan.log",
+                        timeout,
+                        read_only_build=True,
+                        ro_binds=(verifier, drivers),
+                        rw_binds=(docscan_dir,),
+                        cap_jobs=False,
+                        pipe_output=True,
+                        cancel=cancel,
+                    )
                 runs = {job[0]: future.result() for job, future in zip(jobs, futures, strict=True)}
+                if docscan_future is not None:
+                    runs["docscan"] = docscan_future.result()
+            _stop_if_cancelled(cancel)
             # Read the markers through the host-only hard link in the log directory, never through the path under
             # `.lake`: candidate code could have replaced that with a link to any host file meanwhile.
             record["audit_phases"] = audit_phases(phase_record, runs["audit"])
             with contextlib.suppress(OSError):
                 shutil.copyfile(phase_record, logdir / "audit-phases.tsv")
             found = {name: findings_of(kind, log.removesuffix(".log"), runs[name]) for name, kind, _, _, log, _ in jobs}
+            if "docscan" in runs:
+                found["docscan"] = findings_of("lint", "lint-env", runs["docscan"])
             scope = "full"
             if modules is not None:
                 scope = "changed"
@@ -954,28 +1450,63 @@ def _check(
                     }
                     if driver_failed:
                         record["changed_lint"]["skipped"] = "driver_failure"
+                    reuse, refused = sealed_docscan(verifier, runs.get("docscan"))
+                    if refused:
+                        record["docscan_not_reused"] = refused
+                    # A task on the critical path waiting for the lock runs its checks before this one's
+                    # whole-library lint (`HeavyLock.yield_to_priority`).
+                    held.yield_to_priority("the whole-library lint")
                     runs["lint"] = _sandboxed(
                         ["bash", scripts / "lint-env.sh"],
                         worktree,
                         env,
-                        full_lint_env,
+                        {**full_lint_env, **reuse},
                         logdir / "lint-env.log",
                         timeout,
                         read_only_build=True,
                         ro_binds=(verifier, drivers),
                         cap_jobs=False,
+                        cancel=cancel,
                     )
+                    _stop_if_cancelled(cancel)
                     found["lint"] = findings_of("lint", "lint-env", runs["lint"])
+                    docscan_reused = bool(reuse)
+                    if reuse and docscan_rejected(runs["lint"], found["lint"]):
+                        # The saved scan did not validate: scan again rather than report a check of our own.
+                        record["docscan_reuse_failed"] = {k: v for k, v in runs["lint"].items() if k != "output"}
+                        runs["lint"] = _sandboxed(
+                            ["bash", scripts / "lint-env.sh"],
+                            worktree,
+                            env,
+                            full_lint_env,
+                            logdir / "lint-env.log",
+                            timeout,
+                            read_only_build=True,
+                            ro_binds=(verifier, drivers),
+                            cap_jobs=False,
+                            cancel=cancel,
+                        )
+                        _stop_if_cancelled(cancel)
+                        found["lint"] = findings_of("lint", "lint-env", runs["lint"])
+                        docscan_reused = False
                     scope = "full"
-    except Cancelled as error:  # raised only while waiting, before any check started
+    except Cancelled as error:  # while waiting for the lock, or once a running check was stopped
         record.update(
             status="unavailable", reason=str(error), cancelled=True, seconds=round(time.monotonic() - started, 1)
         )
         return record
-    for name, *_ in jobs:
+    if "docscan" in runs:
+        # A docstring finding in a changed module is in both lints' reports: keep the environment lint's.
+        known = {(f.get("linter"), f.get("declaration")) for f in found["lint"] if f.get("declaration")}
+        found["docscan"] = [
+            f for f in found["docscan"] if not f.get("declaration") or (f.get("linter"), f["declaration"]) not in known
+        ]
+    for name in [job[0] for job in jobs] + (["docscan"] if "docscan" in runs else []):
         record[name] = {k: v for k, v in runs[name].items() if k != "output"} | {"findings": len(found[name])}
         record["diagnostics"] += found[name]
     record["lint"]["scope"] = scope
+    if "docscan" in runs:
+        record["lint"]["docscan_reused"] = docscan_reused
     # The scripts, scope files, sealed lint inputs and drivers lived outside the worktree and were mounted
     # read-only into every check (decision 200); without the sandbox nothing kept the candidate's code away
     # from them.
@@ -992,6 +1523,209 @@ def _check(
             json.dumps({k: v for k, v in record.items() if k != "diagnostics"}, indent=2) + "\n"
         )
     return record
+
+
+def _stop_if_cancelled(cancel) -> None:
+    """`Cancelled` once ``cancel`` is set: `_sandboxed` stopped the checks running then (rc 124), and their
+    result must not read as a timeout finding."""
+    if cancel is not None and cancel.is_set():
+        _say("stopped the heavy checks: the task was cancelled")
+        raise Cancelled("cancelled while running the heavy checks")
+
+
+def lint_env_imports_all(scripts: Path) -> bool:
+    """Whether the pinned ``lint-env.sh`` takes ``LINT_IMPORT_ALL`` (TauCetiTools #457); an older one ignores it."""
+    try:
+        return IMPORT_ALL_VARIABLE in (scripts / "lint-env.sh").read_text(errors="replace")
+    except OSError:
+        return False
+
+
+def early_lint(
+    worktree: Path,
+    env: dict,
+    *,
+    base: str,
+    tools_root: Path,
+    logdir: Path,
+    lake: tuple[str, ...] = ("lake",),
+    timeout: float | None = None,
+    cancel=None,
+    priority: bool = False,
+) -> dict:
+    """Two quick checks on the environment already built in ``worktree`` (the caller holds the build
+    lock), run together before the audit so their findings reach the agent minutes sooner:
+
+    - the environment lint over the modules changed since ``base`` and their `lint_neighbours`
+      (`check`'s first-stage lint, widened), with the whole library imported when the pin can
+      (`IMPORT_ALL_VARIABLE`): typically ``simpNF``, one member's new simp lemma taking another lemma
+      out of simp normal form, or a heartbeat timeout only the whole library's imports cause, which
+      compiles. Its record is ``lint``, with ``imported_all`` when the lint said it imported everything
+      and gave its verdict;
+    - the whole-library duplicate-declaration check (``audit-driver --duplicates-only``, as staging's
+      sandbox build runs it): two members declaring one name in different modules compiles, and only the
+      audit's joint import of the whole library rejects it (batch 1514, 4 Dec 2026). Its record is
+      ``duplicates``.
+
+    It is advisory and fails open: a check that cannot give located findings (no changed modules, too
+    many, a busy heavy-check lock, a timeout, a driver failure, an error) is ``unavailable`` with a
+    ``reason``, and the caller runs `check` as before, whose own lints and audit stay authoritative.
+    ``status`` is ``failed`` when either check has findings naming a module (``diagnostics``), else
+    ``passed`` when both passed, else ``unavailable``. ``priority`` is `heavy_lock`'s."""
+    started = time.monotonic()
+    record: dict = {"status": "passed", "diagnostics": []}
+    verifier = None
+    reasons: list[str] = []
+    located: list[dict] = []
+    try:
+        verifier_root = tools_root / VERIFIER_DIR
+        verifier_root.mkdir(parents=True, exist_ok=True)
+        verifier = Path(tempfile.mkdtemp(prefix="early-lint-", dir=verifier_root))
+        # As in `_check`: candidate code can write `.lake`, and the fallback driver build writes under it.
+        work = worktree / WORK_DIR
+        if work.is_symlink():
+            work.unlink()
+        work.mkdir(parents=True, exist_ok=True)
+        scripts, ref = pinned_scripts(worktree, tools_root, verifier, record)
+        lint_env = None
+        try:
+            modules = changed_modules(worktree, base)
+            record["modules"] = len(modules)
+            if not modules:
+                raise Unavailable("no changed TauCeti modules")
+            if len(modules) > CHANGED_LINT_MODULE_LIMIT:
+                raise Unavailable(f"{len(modules)} changed modules, more than the changed-only driver takes")
+            try:
+                neighbours = lint_neighbours(worktree, base, modules, CHANGED_LINT_MODULE_LIMIT - len(modules))
+            except Unavailable as error:  # the changed modules alone, as before
+                neighbours = []
+                record["neighbours_error"] = str(error)
+            record["neighbour_modules"] = len(neighbours)
+            scope_file = verifier / "lint-modules.txt"
+            scope_file.write_text("".join(m + "\n" for m in sorted([*modules, *neighbours])))
+            sealed = seal_lint_inputs(worktree, scripts, env, verifier / "lint-inputs-changed", scope_file)
+            record["lint_inputs_sealed"] = sealed is not None
+            import_all = lint_env_imports_all(scripts)
+            record["lint_import_all"] = import_all
+            lint_env = {
+                "TAUCETI_PROJECT_ROOT": worktree,
+                "TAUCETI_TRUSTED_SCRIPTS": scripts,
+                "LINT_CHANGED_ONLY": "1",
+                "LINT_ONLY_MODULES": scope_file,
+                **({IMPORT_ALL_VARIABLE: "1"} if import_all else {}),
+                "LINT_SHARDS": "1" if repair_sandbox.disabled() else LINT_SHARDS,
+                "TAUCETI_LINT_PROFILE": env.get("TAUCETI_LINT_PROFILE", "0"),
+                **({"LINT_ENV_INPUTS": sealed} if sealed is not None else {}),
+            }
+        except Unavailable as error:
+            record["lint"] = {"status": "unavailable", "reason": str(error)}
+        pristine = pristine_driver_root(worktree, tools_root, ref, env)
+        if pristine is None:
+            drivers, _ = build_drivers(worktree, scripts, env, ref, logdir / "audit-drivers.log", timeout)
+        else:
+            drivers, _ = build_drivers(
+                pristine, scripts, env, ref, logdir / "audit-drivers.log", timeout, tools_root=tools_root
+            )
+        jobs = {
+            "duplicates": (
+                [*lake, "env", drivers / "audit-driver", "--duplicates-only"],
+                None,
+                logdir / "early-duplicates.log",
+            )
+        }
+        if lint_env is not None:
+            lint_env["LINT_DRIVER_EXE"] = drivers / "lint-env-driver"
+            jobs["lint"] = (["bash", scripts / "lint-env.sh"], lint_env, logdir / "early-lint-env.log")
+        with heavy_lock(env, record, logdir, cancel, max_wait=EARLY_LINT_LOCK_WAIT_SECONDS, priority=priority):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                futures = {
+                    name: pool.submit(
+                        _sandboxed,
+                        argv,
+                        worktree,
+                        env,
+                        extra,
+                        log,
+                        EARLY_LINT_TIMEOUT_SECONDS,
+                        read_only_build=True,
+                        ro_binds=(verifier, drivers),
+                        cap_jobs=False,
+                        cancel=cancel,
+                    )
+                    for name, (argv, extra, log) in jobs.items()
+                }
+                runs = {name: future.result() for name, future in futures.items()}
+        for name, run in runs.items():
+            kind, label = ("lint", "lint-env") if name == "lint" else ("audit", "audit")
+            found = findings_of(kind, label, run)
+            mine = [f for f in found if f.get("module")]
+            part = {k: v for k, v in run.items() if k != "output"} | {"status": "passed", "findings": len(mine)}
+            if run["rc"] == 124:
+                part.update(status="unavailable", reason=f"did not finish within {EARLY_LINT_TIMEOUT_SECONDS}s")
+            elif name == "lint" and driver_failure(run, found):
+                part.update(status="unavailable", reason="the changed-only lint driver failed")
+            elif run["rc"] != 0 and not mine:
+                part.update(status="unavailable", reason=f"{label} exited {run['rc']} naming no module")
+            elif mine:
+                part["status"] = "failed"
+                located += mine
+            if name == "lint":
+                # The script prints its line before the driver starts: an import that timed out or
+                # failed lints nothing, so only a lint that gave its verdict counts as one.
+                banner = IMPORTED_ALL.search(run.get("output") or "") is not None
+                part["imported_all"] = banner and part["status"] != "unavailable"
+            record[name] = part
+        for name in ("lint", "duplicates"):
+            if record.get(name, {}).get("status") == "unavailable":
+                reasons.append(f"{name}: {record[name]['reason']}")
+        record["diagnostics"] = located
+        record["status"] = "failed" if located else "unavailable" if reasons else "passed"
+        if reasons:
+            record["reason"] = "; ".join(reasons)
+    except Exception as error:  # fail open: the full checks follow either way
+        record.update(status="unavailable", reason=f"{type(error).__name__}: {error}", diagnostics=[])
+    finally:
+        if verifier is not None:
+            remove_tree(verifier)
+    record["findings"] = len(record["diagnostics"])
+    record["seconds"] = round(time.monotonic() - started, 1)
+    return record
+
+
+def sealed_docscan(verifier: Path, run: dict | None) -> tuple[dict, str | None]:
+    """``({"LINT_DOCSCAN_RESULT": file}, None)`` for the whole-library lint when the first stage's docstring
+    scan passed and its saved output matches the one digest line its piped output printed: ``file`` is a
+    read-only copy in a directory made now, after the scan's job (the only one that could write the save)
+    ended. Else ``({}, reason)``, and ``reason`` None when there was no scan to reuse."""
+    if run is None:
+        return {}, None
+    if run["rc"] != 0:
+        return {}, "scan_failed"
+    digests = DOCSCAN_DIGEST.findall(run.get("output") or "")
+    if len(digests) != 1:
+        return {}, f"digest_lines:{len(digests)}"
+    try:
+        fd = os.open(verifier / DOCSCAN_DIR / DOCSCAN_FILE, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return {}, "unreadable"
+    if hashlib.sha256(data).hexdigest() != digests[0]:
+        return {}, "digest_mismatch"
+    sealed = verifier / DOCSCAN_SEALED_DIR
+    try:
+        sealed.mkdir()
+        (sealed / DOCSCAN_FILE).write_bytes(data)
+        os.chmod(sealed / DOCSCAN_FILE, 0o444)
+        os.chmod(sealed, 0o555)
+    except OSError:
+        return {}, "unwritable"
+    return {"LINT_DOCSCAN_RESULT": sealed / DOCSCAN_FILE}, None
+
+
+def docscan_rejected(run: dict, findings: list[dict]) -> bool:
+    """Whether a whole-library lint given a saved docstring scan failed on that scan, not on the library."""
+    return run["rc"] != 0 and any(DOCSCAN_REJECTED in line for line in run["output"].splitlines())
 
 
 def audit_phases(path: Path, run: dict) -> list[dict]:
@@ -1059,22 +1793,39 @@ def verify(
     timeout: float | None = None,
     lock: Path | None = None,
     audits: bool = True,
+    early: bool = False,
     cancel=None,
+    priority: bool = False,
 ) -> dict:
     """The worker's verification: hold the build lock, run the whole-library ``lake build --iofail`` in
     the sandbox and, when it is green and ``audits``, ``check``. ``ok`` is false when the build failed or a
     check reported a finding; ``diagnostics`` are the findings in the controller's shape (compiler errors
-    of a failed build, else the checks'), also appended to ``.tauceti-repair/errors.jsonl``."""
+    of a failed build, else the checks'), also appended to ``.tauceti-repair/errors.jsonl``.
+
+    With ``early``, `early_lint` runs between the green build and ``check`` (its record is
+    ``early_lint``): when it reports findings the verification stops there, without ``check``, with
+    ``ok`` false, those findings as ``diagnostics`` and ``stopped`` set to ``early_lint``, so the caller
+    can hand them to the agent at once; when ``cancel`` was set meanwhile it stops with ``stopped`` set to
+    ``cancelled``. Otherwise ``check`` runs exactly as without it. ``priority`` (a task on the queue's
+    critical path, ``repair_task.heavy_check_priority``) goes to both: see `heavy_lock`."""
     started = time.monotonic()
     record: dict = {"ok": True, "diagnostics": []}
     lock = lock or worktree / repair_tools.TOOLS_DIR / repair_tools.LOCK_DIR
     repair_tools.take_lock(lock, log=lambda *a, **k: None)
     try:
+        from tauceti_queue import repair_stream_publish
         from tauceti_queue.repair_publish import build_flags
 
-        build = _sandboxed(
-            [*lake, "build", *build_flags(worktree)], worktree, env, None, logdir / "verify-build.log", timeout
-        )
+        # Upload each module's archive as the build writes it, so publication after the build has only
+        # the map and the last archives left (repair_stream_publish).
+        stream = repair_stream_publish.start_for(worktree, env, logdir)
+        try:
+            build = _sandboxed(
+                [*lake, "build", *build_flags(worktree)], worktree, env, None, logdir / "verify-build.log", timeout
+            )
+        finally:
+            if stream is not None:
+                record["stream_publication"] = stream.stop()
         record["build"] = {k: v for k, v in build.items() if k != "output"}
         if build["rc"] != 0:
             found = [d for d in diagnostics.parse_log(build["output"].splitlines()) if d["kind"] == "compiler"]
@@ -1087,19 +1838,43 @@ def verify(
             ]
             record["ok"] = False
         elif audits:
-            checks = check(
-                worktree,
-                env,
-                base=base,
-                tools_root=tools_root,
-                logdir=logdir,
-                lake=lake,
-                timeout=timeout,
-                cancel=cancel,
-            )
-            record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
-            record["diagnostics"] = checks["diagnostics"]
-            record["ok"] = checks["status"] != "failed"
+            if early:
+                found = early_lint(
+                    worktree,
+                    env,
+                    base=base,
+                    tools_root=tools_root,
+                    logdir=logdir,
+                    lake=lake,
+                    timeout=timeout,
+                    cancel=cancel,
+                    priority=priority,
+                )
+                record["early_lint"] = {k: v for k, v in found.items() if k != "diagnostics"}
+                if found["status"] == "failed":
+                    # Back to the agent before the audit runs; the caller verifies again afterwards.
+                    record.update(ok=False, stopped="early_lint", diagnostics=found["diagnostics"])
+                elif cancel is not None and cancel.is_set():
+                    # Stopped or the claim lost during the early lint: start none of the checks.
+                    record.update(ok=False, stopped="cancelled")
+            if record.get("stopped") is None:
+                checks = check(
+                    worktree,
+                    env,
+                    base=base,
+                    tools_root=tools_root,
+                    logdir=logdir,
+                    lake=lake,
+                    timeout=timeout,
+                    cancel=cancel,
+                    priority=priority,
+                )
+                record["checks"] = {k: v for k, v in checks.items() if k != "diagnostics"}
+                record["diagnostics"] = checks["diagnostics"]
+                record["ok"] = checks["status"] != "failed"
+                if checks.get("cancelled"):
+                    # Stopped or the claim lost while waiting for the lock or running the checks: no verdict.
+                    record.update(ok=False, stopped="cancelled")
         if record["diagnostics"]:
             append_errors(worktree / repair_tools.TOOLS_DIR, record["diagnostics"])
     finally:
@@ -1134,6 +1909,7 @@ def helper_checks(root: Path) -> int:
         tools_root=Path(settings["tools_root"]),
         logdir=logdir,
         lake=tuple(settings.get("lake") or ("lake",)),
+        priority=settings.get("priority") is True,
     )
     if result["status"] == "unavailable":
         print(f"audits: could not run ({result['reason']})", flush=True)

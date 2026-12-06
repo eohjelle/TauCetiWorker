@@ -49,19 +49,30 @@ Codex, Claude, and Kiro credentials should report `[ok]` when configured. Missin
 are expected for the standard host-mode deployment; they are only needed for Bubble
 sandboxing or the DeepSeek and MiniMax agents.
 
+## Rounds that need Mathlib
+
+This deployment reviews; it runs no rounds that need Mathlib. Those rounds build
+through [shared Mathlib](shared-mathlib.md), which needs Linux user namespaces and
+bubblewrap overlays. The image includes bubblewrap, but Docker's default seccomp and
+AppArmor profiles block the namespace operations it uses, so `tauceti doctor` reports
+`shared Mathlib` as missing and such rounds stop before the agent starts. Relaxing
+those profiles would apply to every agent command in the container, so the
+deployment does not do it. To author, fix or rebase, run the worker natively on a
+Linux VM or host instead.
+
 ## Worker options
 
 Pass options to the long-running worker when starting it:
 
 ```bash
-TAUCETI_WORKER_ARGS="--only roadmap --roadmap-only Topology" docker compose up -d
+TAUCETI_WORKER_ARGS="--only review" docker compose up -d
 ```
 
 To keep those options for future `docker compose up` commands, put the setting in
 `.env` at the repository root instead:
 
 ```dotenv
-TAUCETI_WORKER_ARGS=--only roadmap --roadmap-only Topology
+TAUCETI_WORKER_ARGS=--only review
 ```
 
 Then apply it normally:
@@ -126,6 +137,13 @@ Update the checkout and replace the image while retaining volumes:
 git pull
 docker compose up -d --build
 ```
+
+This is also how a deployment picks up a moved agent client pin. The
+Dockerfile installs fixed versions of Claude Code, Codex and Kiro at build time
+and disables Claude Code's automatic updater. When a pin moves on main (for
+example, a Claude Code release that a new model requires), run both commands
+above to rebuild the image and recreate the containers; `docker compose restart`
+alone does not pick up a new image or client pin.
 
 After a successful replacement, reclaim stopped containers, unused images, and build
 cache on a dedicated worker host. Run this only after `docker compose up -d` has
