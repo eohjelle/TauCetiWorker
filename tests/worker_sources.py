@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tauceti_tools.ci_candidate import RepositoryIdentity
-from tauceti_tools.forge import GITHUB, Forge, RepositoryRef
+from tauceti_tools.forge import GITHUB, Forge, ForgeError, RepositoryRef
 
 from tauceti_worker.config import Config, Die
 from tauceti_worker.multi_source import collect, deduplicate
@@ -48,6 +48,7 @@ class Sources(unittest.TestCase):
             TAUCETI_FORGEJO_REPOSITORY_ID=str(self.identity.native_id),
             TAUCETI_FORGEJO_TOKEN_FILE=str(credential),
             TAUCETI_FORGEJO_USER_ID="3",
+            TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared"),
         )
         with (
             patch.dict(os.environ, environment),
@@ -69,6 +70,148 @@ class Sources(unittest.TestCase):
             link.symlink_to(credential)
             os.environ["TAUCETI_FORGEJO_TOKEN_FILE"] = str(link)
             with self.assertRaises(OSError):
+                load_source()
+
+    def forgejo_source(self, token, user=None):
+        """A real Forgejo worker source over a fake API, as each agent `gh` process builds one."""
+        from tauceti_worker.forgejo_worker import ForgejoWorkerSource
+
+        api = Mock(forge=self.repo.forge, _token=token, max_bytes=1024 * 1024, max_pages=100)
+        api.request.side_effect = lambda method, path: user if path == "user" else {}
+        api.repository.return_value = {
+            "id": 7,
+            "full_name": self.repo.name,
+            "archived": False,
+            "permissions": {"push": True},
+        }
+        return ForgejoWorkerSource(self.identity, api, token_file=self.root / "worker-token"), api
+
+    @staticmethod
+    def actor_reads(*apis):
+        return sum(1 for api in apis for call in api.request.call_args_list if call.args == ("GET", "user"))
+
+    def shared_state(self):
+        return patch.dict(
+            os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared"), TAUCETI_GITHUB_CACHE_BYPASS="0"
+        )
+
+    def test_cli_actor_is_shared_on_the_host_but_the_binding_is_always_live(self):
+        from tauceti_worker.source_cli import verified_actor
+
+        user = {"id": 3, "login": "worker"}
+        with self.shared_state():
+            first, first_api = self.forgejo_source("token-a", user)
+            second, second_api = self.forgejo_source("token-a", user)
+            self.assertEqual(verified_actor(first), "3")
+            self.assertEqual(verified_actor(second), "3")
+            self.assertEqual(self.actor_reads(first_api, second_api), 1, "a second agent call reuses the answer")
+            other, other_api = self.forgejo_source("token-b", {"id": 4, "login": "other"})
+            self.assertEqual(verified_actor(other), "4", "another credential never gets this one's actor")
+            self.assertEqual(self.actor_reads(other_api), 1, "another credential reads for itself")
+            failing, failing_api = self.forgejo_source("token-c")
+            failing_api.request.side_effect = ForgeError("unauthorized", status=401)
+            self.assertIsNone(verified_actor(failing))
+            self.assertIsNone(verified_actor(failing))
+            self.assertEqual(failing_api.request.call_count, 2, "a failed read is never shared, nor retried")
+            failing_api.request.side_effect = lambda method, path: {"id": 5, "login": "rotated"}
+            self.assertEqual(verified_actor(failing), "5", "the credential reads once it works again")
+
+    def test_every_actor_caller_shares_one_answer_per_credential(self):
+        from tauceti_worker import github_transport
+
+        user = {"id": 3, "login": "worker"}
+        with self.shared_state():
+            source, api = self.forgejo_source("token-a", user)
+            for _ in range(3):
+                self.assertEqual(source.authenticated_actor(), self.actor)
+            self.assertEqual(self.actor_reads(api), 1)
+            self.assertEqual(source.authenticated_actor(live=True), self.actor)
+            self.assertEqual(self.actor_reads(api), 2, "a live read bypasses the shared answer")
+
+            # A malformed shared entry never decides; the caller reads live and does not store it.
+            path = github_transport._shared_path(["forgejo_actor", self.repo.forge.key], source.cache_namespace)
+            self.assertFalse(path.exists(), "the entry is keyed by the credential hash, not the repository")
+            path = github_transport._shared_path(["forgejo_actor", self.repo.forge.key], source._credential)
+            self.assertTrue(path.exists())
+            self.assertNotIn("token-a", path.read_text() + str(path))
+            stored = json.loads(path.read_text())
+            for value in ({"id": "3", "login": "worker"}, {"id": 0, "login": "worker"}, ["3"]):
+                with self.subTest(value=value):
+                    path.write_text(json.dumps({**stored, "value": value}))
+                    before = self.actor_reads(api)
+                    self.assertEqual(source.authenticated_actor(), self.actor)
+                    self.assertEqual(self.actor_reads(api), before + 1)
+
+            # A stored entry that is malformed is repaired once under the lock, then shared.
+            path.write_text(json.dumps({**stored, "value": {"id": "3"}}))
+            before = self.actor_reads(api)
+            self.assertEqual(source.authenticated_actor(), self.actor)
+            self.assertEqual(source.authenticated_actor(), self.actor)
+            self.assertEqual(self.actor_reads(api), before + 1, "the repaired entry is shared")
+
+            # A token that changes while the request is in flight never publishes its answer
+            # under the original credential's key.
+            fresh, fresh_api = self.forgejo_source("token-e")
+
+            def swapped(method, path):
+                fresh_api._token = "token-b"
+                return {"id": 4, "login": "other"}
+
+            fresh_api.request.side_effect = swapped
+            self.assertIsNone(fresh.authenticated_actor())
+            later, later_api = self.forgejo_source("token-e", {"id": 5, "login": "owner"})
+            self.assertEqual(later.authenticated_actor().principal.native_id, "5")
+            self.assertEqual(self.actor_reads(later_api), 1, "nothing was stored for token-e")
+
+            # A token swapped under a constructed source never answers with the old identity.
+            api._token = "token-b"
+            self.assertIsNone(source.authenticated_actor())
+            self.assertEqual(source.last_failure.kind, "SourceBindingChanged")
+
+            # An answer that is not a native actor is never shared.
+            bad, bad_api = self.forgejo_source("token-d", {"id": "3", "login": "worker"})
+            self.assertIsNone(bad.authenticated_actor())
+            self.assertIsNone(bad.authenticated_actor())
+            self.assertEqual(self.actor_reads(bad_api), 2)
+
+    def test_cli_load_checks_the_binding_live_even_with_the_actor_cached(self):
+        from tauceti_worker.source_cli import load_source
+
+        credential = self.root / "worker-token"
+        credential.write_text("private-test-token\n")
+        credential.chmod(0o600)
+        apis = []
+
+        def client(forge, token):
+            source, api = self.forgejo_source(token, {"id": 3, "login": "worker"})
+            apis.append(api)
+            return api
+
+        environment = dict(
+            TAUCETI_SOURCE_BINDING=json.dumps(self.identity.record()),
+            TAUCETI_FORGEJO_ORIGIN=self.repo.forge.url,
+            TAUCETI_FORGEJO_TOKEN_FILE=str(credential),
+            TAUCETI_FORGEJO_USER_ID="3",
+            TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared"),
+            TAUCETI_GITHUB_CACHE_BYPASS="0",
+            GH_TOKEN="unrelated-github-token",
+        )
+        with patch.dict(os.environ, environment), patch("tauceti_tools.forge.Forgejo", side_effect=client):
+            load_source()
+            load_source()
+            self.assertEqual(sum(api.repository.call_count for api in apis), 2, "the binding is checked every call")
+            self.assertEqual(self.actor_reads(*apis), 1, "the actor is shared")
+            original = client
+
+            def revoked(forge, token):
+                api = original(forge, token)
+                api.repository.side_effect = ForgeError("401", status=401)
+                return api
+
+            with patch("tauceti_tools.forge.Forgejo", side_effect=revoked), self.assertRaises(ForgeError):
+                load_source()
+            os.environ["TAUCETI_FORGEJO_USER_ID"] = "4"
+            with self.assertRaises(ValueError):
                 load_source()
 
     def test_native_branch_leases_use_the_shared_lease_repository(self):
@@ -327,6 +470,35 @@ class Sources(unittest.TestCase):
             self.assertEqual(output, "3\n")
         run.assert_not_called()
         self.assertEqual(self.source.open_prs.call_count, 1, "agents share the host's listing")
+
+    def test_agent_open_listing_with_urls_is_the_shared_survey_inventory(self):
+        self.source.shared_inventory = False
+        self.source.cache_namespace = "e" * 64
+        self.source.inventory_fields = tuple(self.row())
+        self.source.open_prs.return_value = [self.row(3), self.row(2)]
+        with patch.dict(os.environ, TAUCETI_GITHUB_SHARED_DIR=str(self.root / "shared")):
+            # The shape agents ask for most often after the plain one: `url` is not a listed field,
+            # and without it these went to a native listing of their own, uncached, with diff stats.
+            listing = ["pr", "list", "-R", "one/project", "--limit", "30", "--json", "number,headRefName,url"]
+            output, run = self.run_cli(listing)
+            self.assertEqual(output, "")
+            run.assert_called_once()
+            self.source.open_prs.assert_not_called()  # a bounded request never refreshes the inventory
+            self.run_cli(["pr", "list", "-R", "one/project", "--json", "number"])  # a survey or agent lists
+            self.assertEqual(self.source.open_prs.call_count, 1)
+            output, run = self.run_cli(listing)
+        self.assertEqual(
+            json.loads(output),
+            [dict(number=n, headRefName="proposal", url=self.repo.pull_url(n)) for n in (3, 2)],
+        )
+        run.assert_not_called()
+        self.assertEqual(self.source.open_prs.call_count, 1, "agents share the host's listing")
+        # Fields the issue index holds keep that cheaper read, url or not.
+        self.source.api.pages.return_value = iter([[dict(number=5, title="T", pull_request=dict(merged=False))]])
+        output, _ = self.run_cli(["pr", "list", "-R", "one/project", "--json", "url", "-L", "1"])
+        self.assertEqual(json.loads(output), [dict(url=self.repo.pull_url(5))])
+        self.source.api.pages.assert_called_once()
+        self.assertEqual(self.source.open_prs.call_count, 1)
 
     def test_agent_open_listing_refuses_a_fallback_copy(self):
         import time
@@ -694,7 +866,8 @@ ci="one/project"
         review_work = Survey("worker")
         review_work.reviewable.actionable.append(Candidate(1, "a" * 40))
         self.source.token_file = self.root / "token"
-        self.source.api.request.return_value = {"id": 3, "email": "worker@example.org"}
+        # Renamed since the shared actor answer: commits carry the login of the live profile.
+        self.source.api.request.return_value = {"id": 3, "login": "renamed-worker", "email": "worker@example.org"}
         self.source.writable_repository.return_value = RepositoryRef(self.repo.forge, "native-user/TauCeti")
         self.source.pr_list.return_value = []
         authoring = SimpleNamespace(cfg=self.cfg, gh=self.source, rs=Mock(), counters=Mock(read=Mock(return_value=0)))
@@ -732,6 +905,7 @@ ci="one/project"
             os.environ.pop("TAUCETI_FORK", None)
             run_round(None, options)
         [(environment, prompt)] = launches
+        self.assertEqual(environment["GIT_AUTHOR_NAME"], "renamed-worker")
         self.assertEqual(environment["TAUCETI_PUSH_REMOTE"], "https://git.example.org/native-user/TauCeti")
         self.assertIn("--head native-user:roadmap/", prompt)
         self.source.writable_repository.assert_called_once_with()
@@ -962,6 +1136,74 @@ ci="one/project"
         native.reviewable.actionable.append(Candidate(2, "b" * 40))
         result = self.outage_round(github=down, forgejo=native, new_pr_forge="forgejo")
         self.assertEqual(result, (0, [("forgejo", ["review"])]))
+
+    def test_native_round_activates_its_source_only_on_demand_and_for_the_whole_round(self):
+        import contextlib
+
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import RoundOpts, _activate_source, _native_forge
+
+        native = Survey(worker_id="test")
+        native.kind("fix").actionable.append(Candidate(2, "b" * 40))
+        worker = SimpleNamespace(cfg=self.cfg, gh=self.source)
+        events = []
+
+        @contextlib.contextmanager
+        def activate(source, cfg):
+            events.append("enter")
+            yield
+            events.append("exit")
+
+        def execute(w, opts, prepared_survey):
+            events.append(_native_forge(w))
+            if not prepared_survey.kind("fix").actionable[0].pr % 2:
+                _activate_source(w)
+                _activate_source(w)
+            events.append("work")
+            return 0
+
+        options = RoundOpts(only=["fix"], agent="auto", work_model="auto", sandbox_host=True, dry_run=False)
+        with (
+            patch(
+                "tauceti_worker.multi_source.collect",
+                return_value=[
+                    ("github", SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project")), Survey("test")),
+                    ("forgejo", worker, native),
+                ],
+            ),
+            patch("tauceti_worker.multi_source.activate", side_effect=activate),
+            patch("tauceti_worker.work_units.run_round", side_effect=execute),
+        ):
+            self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
+            self.assertEqual(events, ["git.example.org", "enter", "work", "exit"])
+            self.assertIsNone(worker.source_activation, "the deferral ends with the round")
+            events.clear()
+            native.kind("fix").actionable[0] = Candidate(3, "c" * 40)
+            self.assertEqual(run_round(None, options, use_fleet_focus=False), 0)
+        self.assertEqual(events, ["git.example.org", "work"], "a round that needs no source never activates it")
+
+    def test_native_authoring_activation_outage_falls_back_like_a_failed_tier(self):
+        # The native PR tiers may all be declined on host records without activating the source,
+        # so authoring's activation can be the first to find the source down.
+        from tauceti_worker.config import ClaimCollision, SourceUnavailable
+        from tauceti_worker.multi_source import run_round
+        from tauceti_worker.work_units import NoEligibleWork, RoundOpts
+
+        worker = SimpleNamespace(cfg=self.cfg, gh=self.source)
+        github = SimpleNamespace(cfg=self.cfg, gh=SimpleNamespace(repo="one/project"))
+        observations = [("github", github, Survey("test")), ("forgejo", worker, Survey("test"))]
+        options = RoundOpts(only=["roadmap"], agent="auto", work_model="auto", sandbox_host=True, dry_run=False)
+        with (
+            patch.dict(os.environ, {"TAUCETI_NEW_PR_FORGE": "forgejo"}),
+            patch("tauceti_worker.multi_source.collect", return_value=observations),
+            patch("tauceti_worker.account_pressure.count_account", return_value={"github": 0, "forgejo": 0}),
+            patch("tauceti_worker.multi_source.activate", side_effect=SourceUnavailable("down")) as activate,
+            patch("tauceti_worker.work_units.run_round", return_value=0) as execute,
+        ):
+            with self.assertRaises((ClaimCollision, NoEligibleWork)):
+                run_round(None, options, use_fleet_focus=False)
+        activate.assert_called_once()
+        execute.assert_not_called()
 
     def test_partial_inventory_waits_instead_of_authoring(self):
         # Open Forgejo PRs' targets are unknown, so new GitHub authoring could duplicate them.
@@ -1600,6 +1842,7 @@ ci="one/project"
 
         from tauceti_worker.multi_source import publish_native_reviews
 
+        (source_config(self.cfg, self.source).state / "review-work/1").mkdir(parents=True)
         with (
             patch("tauceti_worker.multi_source.native_source", return_value=self.source),
             patch("tauceti_worker.multi_source.activate", return_value=contextlib.nullcontext()),
@@ -1610,6 +1853,22 @@ ci="one/project"
             self.source.anonymous_discovery = False
             self.assertTrue(publish_native_reviews(self.cfg))
             pending.assert_called_once()
+
+    def test_native_review_publication_skips_activation_without_review_output(self):
+        from tauceti_worker.multi_source import publish_native_reviews
+
+        self.source.anonymous_discovery = False
+        root = source_config(self.cfg, self.source).state / "review-work"
+        with (
+            patch("tauceti_worker.multi_source.native_source", return_value=self.source),
+            patch("tauceti_worker.multi_source.activate", side_effect=AssertionError("activated")),
+            patch("tauceti_worker.source_publication.pending", side_effect=AssertionError("recovered")),
+        ):
+            self.assertFalse(publish_native_reviews(self.cfg))  # no review-work directory
+            root.mkdir(parents=True)
+            (root / "stray").write_text("")
+            (root / "link").symlink_to(self.cfg.state)
+            self.assertFalse(publish_native_reviews(self.cfg))  # nothing recover() would visit
 
     def test_a_round_publishes_the_authoring_backpressure_it_enforces(self):
         from tauceti_worker.multi_source import run_round
