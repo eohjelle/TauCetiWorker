@@ -18,6 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -92,6 +93,7 @@ def main():
         origin = root / "origin.git"
         subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(origin)], check=True)
         agents = tc.agents
+        agents.git_author_identity = lambda: ("t", "t@example.com")
         agents.sync_mathlib_pool = lambda cfg: None
         agents.CHECKOUT_URL = str(origin)
         main_oid = git(origin, "rev-parse", "main").strip()
@@ -130,6 +132,14 @@ def main():
         git(one.checkout, "commit", "-qam", "commit then reset away")
         (one.checkout / "Draft.lean").write_text("unpushed draft\n")
         settled(one.checkout)
+        with patch.dict(os.environ, {"TAUCETI_PRESERVE_LEGACY_RECOVERY": "1"}):
+            with patch.object(agents, "checkout_preservation_problem", None, create=True):
+                check("missing preservation check blocks replacement", not rw.prepare(one, str(origin)))
+            with patch.object(agents, "checkout_preservation_problem", lambda tree: "pending work", create=True):
+                check("a preservation refusal blocks replacement", not rw.prepare(one, str(origin)))
+            with patch.object(agents, "checkout_preservation_problem", side_effect=OSError("unreadable"), create=True):
+                check("a failed preservation check blocks replacement", not rw.prepare(one, str(origin)))
+            check("the unpublished draft survives all refusals", (one.checkout / "Draft.lean").is_file())
         rw.release(one)
         check("round end removed the worktree", not one.checkout.exists())
         check("nothing unpushed was saved", legacy_absent(one))
@@ -229,7 +239,6 @@ def persistent_rounds(root, origin, seed):
     import contextlib
     import io
     import json
-    from unittest.mock import patch
 
     agents = tc.agents
     os.environ["TAUCETI_HOST_REPOSITORIES"] = str(root / "persistent-host")
@@ -376,6 +385,64 @@ def persistent_rounds(root, origin, seed):
     check("with main's new file", (two.checkout / "B.lean").is_file())
     check("the .lake link is gone", not (two.checkout / ".lake").is_symlink())
     check("its target is untouched", (outside / "keep").read_text() == "not the worker's")
+
+    # 4b. The full fetch fails (a forge's proxy cuts the pack): the round fetches main alone.
+    (seed / "C.lean").write_text("theorem c : True := trivial\n")
+    git(seed, "add", "-A")
+    git(seed, "commit", "-qm", "advance again")
+    git(seed, "push", "-q", str(origin), "main")
+    git(seed, "push", "-q", str(origin), "main:side")  # another branch the full fetch would bring
+    advanced = git(origin, "rev-parse", "main").strip()
+    real_git = rw._git
+    fetches = []
+
+    def cut(args):
+        return subprocess.CalledProcessError(128, ["git", *args], "", f"cut {' '.join(args)}")
+
+    def full_fetch_cut(*args, **kwargs):
+        if args[:1] == ("fetch",):
+            fetches.append(args)
+        if args == ("fetch", "--quiet", "--prune", "origin"):
+            raise cut(args)
+        return real_git(*args, **kwargs)
+
+    def every_fetch_cut(*args, **kwargs):
+        if args[:1] == ("fetch",):
+            raise cut(args)
+        return real_git(*args, **kwargs)
+
+    clone = rw.host_clone()
+    os.utime(clone / "FETCH_HEAD", (0, 0))
+    settled(two.checkout)
+    with patch.object(rw, "_git", side_effect=every_fetch_cut):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), contextlib.redirect_stdout(log):
+            check("with every fetch cut, preparation fails", not agents.prepare_checkout(two, work="fix", pr=2))
+    check("and reports the full fetch's error", "cut fetch --quiet --prune origin" in log.getvalue())
+    check("and the main-only fetch's error", "origin/main alone also failed" in log.getvalue())
+    check("FETCH_HEAD does not look fresh", (clone / "FETCH_HEAD").stat().st_mtime == 0)
+    settled(two.checkout)
+    with patch.object(rw, "_git", side_effect=full_fetch_cut):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log), contextlib.redirect_stdout(log):
+            check("with the full fetch cut, the round prepares", agents.prepare_checkout(two, work="fix", pr=2))
+    check("the main-only fetch is logged", "fetched origin/main alone" in log.getvalue())
+    check("and the tree is at the new main", git(two.checkout, "rev-parse", "HEAD").strip() == advanced)
+    check(
+        "only main was fetched",
+        fetches[-1] == ("fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main")
+        and not git(clone, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/side", check_rc=False).strip(),
+    )
+    check("the partial fetch is recorded", (clone / rw.PARTIAL_FETCH).read_text().strip() == "main")
+    # Within the fetch interval, a round on main trusts it; a round on another base does not.
+    fetches.clear()
+    with patch.object(rw, "_git", side_effect=full_fetch_cut), patch.dict(os.environ, {"TAUCETI_BASE_BRANCH": "main"}):
+        rw._fetch()
+    check("a round on main skips the fresh fetch", fetches == [])
+    with patch.dict(os.environ, {"TAUCETI_BASE_BRANCH": "side"}):
+        rw._fetch()
+    check("a round on another base fetches", git(clone, "rev-parse", "refs/remotes/origin/side").strip() == advanced)
+    check("and a full fetch clears the record", not (clone / rw.PARTIAL_FETCH).exists())
 
     # 5. A worktree that cannot be reset is replaced by a fresh one.
     settled(two.checkout)
