@@ -32,7 +32,10 @@ account's existing manager. Its `TAUCETI_FLEET_ADMISSION_FILE` names a private,
 controller-owned version-1 JSON policy with `expires_at` and an allowed `workers`
 list. The controller refreshes it while running. Missing, malformed, expired, or
 clock-inconsistent policies prevent new rounds and paid Claude API admissions;
-an already-started agent session runs to completion. Workers report
+an already-started agent session runs to completion. A review round is checked
+before its engine starts; its engine builds nothing and its reviewers have no
+shell, so its paid Claude API calls are admitted without a further fleet check
+(funding checks still apply to each call). Workers report
 `waiting-capacity` while draining instead of being terminated. Workers without
 the environment variable behave as before.
 
@@ -370,6 +373,8 @@ other top-level key is an error, as is any unrecognized field inside a
 | `roadmap_skip` | string list | `[]` | Roadmap areas to exclude. `roadmap_only` wins on overlap |
 | `all_roadmaps` | bool | unset | `true`: rounds that choose their own area choose among every roadmap, not only the core ones. `false`: only the core ones, even when the manager's environment sets `TAUCETI_ALL_ROADMAPS=1`. Unset: as that environment says |
 | `roadmap_targets` | string | unset | Absolute path of an operator [target list](target-lists.md). Roadmap rounds author only its open items whose prerequisites have landed, one claimed item per round. Owned marked pull requests also take priority within each existing maintenance/review stage. Several workers may name the same file |
+| `goal` | string | unset | Name of a [goal](target-lists.md#goals): roadmap rounds author from `goals/NAME-items.md` of the roadmap repository, as `--goal NAME`. Letters, digits, `_` and `-`. Blank means none, overriding a `TAUCETI_GOAL` the manager inherited; unset leaves both goal variables to the worker's environment. Exclusive with `roadmap_targets` |
+| `goal_only` | bool | `false` | `--goal-only`: a round with no eligible goal item authors nothing instead of drawing one of the goal's areas. Requires `goal`. Whenever `goal` is set, even blank, the worker is launched with `--goal-only` or `--no-goal-only`, so `TAUCETI_GOAL_ONLY` from the manager's environment does not apply |
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
@@ -522,6 +527,29 @@ preparation therefore removes each such module's trace (and its `.hash` sidecars
 restores CI's outputs by hard link. Modules CI has not published are the agent's own work and
 are left alone. The receipt counts `ci_disagreeing_traces`, `ci_disagreeing_removed` and
 `ci_disagreeing_skipped` (deferred because a file was busy).
+
+Most preparations have nothing to expand, yet each ran `lake cache get` twice (the branch, then
+main) at about a minute of CPU each, only to rewrite mappings the host already had. A fetch's
+effect is fixed by the revision map it picks, the archives that map names and the mapping form
+Lake writes for a row. So when the map Lake would pick is already in the round's download
+directory (with `--rev`, that revision; without, the first commit on `git rev-list HEAD -n
+<max-revs>` with a map there), every archive it names was seeded there, every local-path dependency
+exists, and a real fetch for the same workspace configuration (lakefile, `lake-manifest.json`,
+`lean-toolchain`, `.lake/package-overrides.json`, Lake executable, `ELAN_TOOLCHAIN`, Lake
+configuration and command shape) recorded its mapping form under the pool's
+`fetch-reuse/` in the last 12 hours, preparation answers the fetch itself and Lake does not run.
+Without `--rev`, Lake asks the service about each commit above that first map, so a fix branch,
+whose own commits CI has usually not published, would always run Lake. Preparation instead asks
+the service the same question, last and only once everything local qualifies: the same `curl`
+command Lake runs, in the checkout with the fetch's environment, at the revision-map URL Lake
+logged for this configuration (kept in the record, and used only while its toolchain scope names
+the toolchain elan selects for the checkout). Only when each of those commits (at most 32, within
+60 seconds in all) gets a 404, which Lake reads as "no map", is the walk answered from the nearest
+mapped ancestor. Any other answer, including a published map or an error, runs Lake. These
+answers are not remembered between rounds.
+Anything else, including any error, runs Lake as before, and a real fetch re-records. Answered
+mappings enter the manifest exactly as Lake's would; a later real fetch in the same round still
+writes after them. The receipt counts `fetch_reused`; `TAUCETI_CACHE_FETCH_REUSE=0` turns it off.
 
 Agents do not fetch TauCeti's cache themselves. Run with the worker's private `LAKE_CACHE_DIR`,
 `lake cache get` would rewrite every mapping preparation expanded back to its archive, Lake would
@@ -812,6 +840,8 @@ entry with `enabled = true`.
 | `--roadmap-skip AREAS` | `roadmap_skip`, as a comma-separated list |
 | `--all-roadmaps`, `--no-all-roadmaps` | `all_roadmaps` (`true`, `false`); neither leaves it unset |
 | `--roadmap-targets FILE` | `roadmap_targets`, made absolute |
+| `--goal NAME` | `goal` |
+| `--goal-only` | `goal_only` |
 | `--extra-roadmap-prompt TEXT` | `extra_roadmap_prompt` |
 | `--source PATH_OR_URL` | `source`; also requires `roadmap` in `--only` and a non-empty `--roadmap-only` |
 | `--author-model MODEL` | `author_model` |
