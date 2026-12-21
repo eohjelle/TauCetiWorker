@@ -14,8 +14,9 @@ import time
 
 from . import claim_outage
 from .config import ClaimCollision, Config, Die, GitHubUnavailable, log
-from .constants import CLAIM_HEARTBEAT_S, CLAIM_TTL_S, ROUND_LOCK_WAIT, ROUND_TIMEOUT
+from .constants import CLAIM_HEARTBEAT_S, CLAIM_TTL_S, EX_HALTED, ROUND_LOCK_WAIT, ROUND_TIMEOUT
 from .github import claims_repo
+from .identity import HALT_CHANNEL, receive_halt
 from .paths import CLAIM_SH, self_argv, self_env
 from .storage import clean_round_temp, snapshot_round_temp
 
@@ -183,10 +184,13 @@ def lock_round(fd: int, wait: float, what: str) -> bool:
             time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
 
-def spawn_round(argv_tail: list[str], *, timeout: int = ROUND_TIMEOUT, temporary=None) -> subprocess.Popen:
+def spawn_round(
+    argv_tail: list[str], *, timeout: int = ROUND_TIMEOUT, temporary=None, halt_channel: int | None = None
+) -> subprocess.Popen:
     """Spawn one round as a child in its OWN session (so the loop can kill the whole group). Invokes
     the current interpreter directly on this file (NOT via the uv shebang) to avoid a uv wrapper
-    process between the loop and the round — sys.executable is already the uv-resolved interpreter."""
+    process between the loop and the round — sys.executable is already the uv-resolved interpreter.
+    `halt_channel` is the write end of a pipe the round reports an identity halt on."""
     cmd = self_argv("_round", *argv_tail)
     env = self_env()
     env["TAUCETI_ROUND_DEADLINE"] = str(time.time() + timeout)
@@ -194,7 +198,12 @@ def spawn_round(argv_tail: list[str], *, timeout: int = ROUND_TIMEOUT, temporary
     env["TAUCETI_LOOP_ROUND"] = "1"  # The loop starts the between-rounds relink after this round.
     if temporary is not None:
         env["TMPDIR"] = str(temporary)
-    return subprocess.Popen(cmd, start_new_session=True, env=env)
+    env.pop(HALT_CHANNEL, None)
+    passed = ()
+    if halt_channel is not None:
+        env[HALT_CHANNEL] = str(halt_channel)
+        passed = (halt_channel,)
+    return subprocess.Popen(cmd, start_new_session=True, env=env, pass_fds=passed)
 
 
 def signal_group(pgid: int, sig: int) -> str:
@@ -563,7 +572,10 @@ def cmd_heartbeat(args) -> int:
 
 def run_round_subprocess(argv_tail: list[str], timeout: int = ROUND_TIMEOUT) -> int:
     """Run one round as a child under a hard timeout; tear down the group on expiry. Used by the loop.
-    Maps a timed-out round to rc 124, a SIGKILL-after-grace to 137 (matching the shell's `timeout`)."""
+    Maps a timed-out round to rc 124, a SIGKILL-after-grace to 137 (matching the shell's `timeout`).
+
+    A round that exits EX_HALTED having reported an identity halt raises that `Halted` here, whether
+    or not it could write the halt record; a status 84 from anything else is returned as it is."""
     from .budget import budget_dir, process_identity
     from .claude_api import api_mode
     from .usage_supervisor import ensure_supervisor, record_round_end
@@ -574,18 +586,28 @@ def run_round_subprocess(argv_tail: list[str], timeout: int = ROUND_TIMEOUT) -> 
             ensure_supervisor(budget_dir())
         except Exception as error:
             log(f"usage supervisor startup pending: {error}")
-    temporary = snapshot_round_temp()
+    verdicts, channel = os.pipe()
+    temporary = None
     try:
-        p = spawn_round(argv_tail, timeout=timeout, **({"temporary": temporary[0]} if temporary is not None else {}))
-    except OSError:
-        if temporary is not None:
+        temporary = snapshot_round_temp()
+        p = spawn_round(
+            argv_tail, timeout=timeout, temporary=temporary[0] if temporary is not None else None, halt_channel=channel
+        )
+    except BaseException as error:
+        os.close(verdicts)
+        if temporary is not None and isinstance(error, OSError):
             clean_round_temp(temporary)
         raise
+    finally:
+        os.close(channel)
     owner = process_identity(p.pid) if accounting else None
     ending = "exit"
     pgid = p.pid  # spawn_round's start_new_session ⇒ the round leads its own group; pgid == leader pid
     try:
-        return p.wait(timeout)
+        rc = p.wait(timeout)
+        if rc == EX_HALTED and (halt := receive_halt(verdicts)) is not None:
+            raise halt
+        return rc
     except subprocess.TimeoutExpired:
         ending = "timeout"
         log(f"round timed out after {timeout}s — tearing down")
@@ -597,6 +619,7 @@ def run_round_subprocess(argv_tail: list[str], timeout: int = ROUND_TIMEOUT) -> 
         kill_round_group(p)
         raise
     finally:
+        os.close(verdicts)
         # Even a round that exits 0 can leave the agent's backgrounded build-waiters alive; the timeout
         # path's kill_round_group never runs for it. Sweep the group on EVERY exit so a leaked poll-loop
         # lives at most one round, not forever (a no-op once kill_round_group already cleared the group).
