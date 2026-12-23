@@ -576,7 +576,8 @@ without restarting workers. Cleanup uses one collector lock and resumes interrup
 directory deletions. Directed pressure requests prefer private
 artifact archives and prefer workers without active rounds.
 If every worker is busy, one is still selected for reclamation at its next safe boundary.
-Ordinary pressure preserves young build trees. At critical headroom, workers retain their
+Ordinary pressure preserves young build trees; below the low-water mark the collector deletes idle
+workers' build trees itself (see below). At critical headroom, workers retain their
 independent emergency reclamation at safe round boundaries, including throughout the existing
 headroom hysteresis band; a missing collector or damaged request cannot suppress that path.
 A concrete out-of-space error during cache preparation also
@@ -611,6 +612,14 @@ still selects the revision; an archive the hints miss is a download, never a wro
 Seeding skips duplicates, and an archive removed concurrently by pool collection
 is an individual cache miss for Lake to fetch. Native fetch arguments and Mathlib snapshot
 keys/inventory checks are unchanged.
+
+Rounds on one host take turns to seed and fetch (a flock on the pool's
+`locks/fetch-*.lock`), from seeding until the round has published its revision maps; expansion
+is not part of the turn. A round that waits then seeds from the archives other rounds' download
+directories list in their `shared-archives.json` (Lake's verified downloads and pool seeds, never
+a private archive), so two rounds released together, as by the end of a shared Mathlib build, do
+not each download the same archives. A turn still held after 30 minutes is passed by, and the
+waiter fetches beside it as before.
 
 A worker's build tree outlives its rounds, so it can hold modules an earlier round compiled
 locally. When CI has published outputs for the same input hash and they differ from the
@@ -785,6 +794,26 @@ After pool eviction, the collector can request private-store reclamation from on
 with substantial unused artifacts. This runs at an ordinary round boundary, keeps the current
 build tree warm, and has a 12-hour per-worker cooldown. Live build artifacts are protected;
 a target larger than the reclaimable data does not trigger a fleet-wide cache wipe.
+Below 15% free space (at most 40 GiB, on every disk size, where admission's critical latch holds
+new rounds back), the collector first deletes, for every worker with no round running, the
+`.lake/build` of each of its checkouts (in place or parked between rounds) and its default Lake
+store; dependency checkouts in `.lake/packages` stay. A worker counts as idle when no process has
+its `round.lock` open and the collector can take that lock and the worker's build-tree lock. A
+checkout any process uses (a working directory or open file anywhere in it or its parked `.lake`)
+keeps its trees and the worker's Lake store; so does a tree with a mount inside, or one two
+configurations claim. Only the free space of a tree's own filesystem decides, and this is Linux
+only. The locks are held only to rename each tree aside, beside its checkout (`*.idle-reclaim.retention-deleting`),
+so a loop's next round waits at most seconds, and then prepares a cold tree (rehydrating from the
+pool or remote cache, or rebuilding). The staged trees are deleted within half of the
+collection's time, leaving pool deletion the rest; the next run finishes any remainder. While idle checkouts link the
+pool's files, deleting pool entries frees nothing (chungus2, 22 December 2026: 135 of 160 GiB in
+the pool was also linked from idle checkouts, and a collection deleted 10,657 entries for 0
+bytes); once the trees are gone, pool collection deletes those entries. The cleanup report's
+`idle_build_trees` field lists the workers and the bytes their trees freed. Still below that mark,
+the run does no full inventory (`inventory.mode` `skipped`), since deletion does not need one,
+nor does it use an estimate from an inventory that counted the deleted trees;
+between it and the 20% (60 GiB) walk trigger, a walk that missed its deadline is retried only after
+the usual growing pause rather than every run.
 Mathlib's own `cache clean` runs at most daily in the private archive store, removing stale links
 for dependency trees no longer in use so those archives cannot be perpetually re-promoted.
 Review scratch (`<worker state>/review-work/review-*`) is deleted when its review ends, except a
@@ -1212,6 +1241,14 @@ disk headroom is low. It also deletes, for every worker and at every round
 start, the recovery records, retained checkouts, cleanup queues, verification
 checkpoints and continuation state that older releases kept: rounds are
 all-or-nothing, so this legacy data is deleted, never migrated.
+Every round start also records its data root in `cleanup-roots.json` in the activity
+directory, and the timer's collector collects every root recorded there in the last 30 days,
+whichever installation sharing that activity directory wrote the unit (on a Fleet host, the Fleet
+worker manager's root and a separate `tauceti workers` manager's root); a recorded root is never
+treated as an earlier installation's to delete. Rounds of a recorded root then start no fallback
+collector. A fallback collector that finds another collector running waits for it, at most 55
+minutes, and then collects its own root; its marker in the activity directory
+(`cleanup-fallback-*.json`) records `blocked_at` while it waits and `gave_up_at` if it stops.
 Its output goes to `cleanup-fallback.log` in the activity directory. Set
 `TAUCETI_BACKGROUND_CLEANUP=off` to stop rounds from starting it.
 
