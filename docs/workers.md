@@ -416,11 +416,12 @@ killing it; disabling or removing a worker stops it at once.
 ### Identity halt
 
 Each selected source with a configured identity is asked which account its
-credential belongs to before the loop starts and once at the start of every
-round, one request each time: GitHub's `GET /user` for a worker with
-`github_account`, and the Forgejo source's `GET /api/v1/user` for a worker with
-`--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment. `workers.toml`
-has no source selection yet, so a managed worker is checked on GitHub only.
+credential belongs to before the loop starts and at the start of every round.
+A worker with `github_account` sends GitHub `GET /user`; round starts with the
+same credential on one host share an answer for five minutes. A worker with
+`--forgejo` and `TAUCETI_FORGEJO_USER_ID` in its environment sends the Forgejo
+source `GET /api/v1/user` each time. `workers.toml` has no source selection
+yet, so a managed worker is checked on GitHub only.
 Two answers stop the worker until a person intervenes:
 
 | Reason | GitHub's answer | Forgejo's answer |
@@ -1240,8 +1241,9 @@ What an isolated worker inherits is the credential, not your configuration. Its
 `.claude` directory gets a `settings.json` of its own, no `CLAUDE.md`, and only
 the one `pi` skill the worker itself dispatches through, so a round behaves the
 same whoever ran it and your personal instructions cannot contradict the task
-prompt. Edit that generated `settings.json` in place to tune a worker; it is
-written once and never overwritten. `TAUCETI_INHERIT_CLAUDE_CONFIG=1` restores
+prompt. It also turns off Claude Code's own PR and commit sign-off, because the
+task prompts give one that names the model. Edit that generated `settings.json`
+in place to tune a worker; an edited file is never overwritten. `TAUCETI_INHERIT_CLAUDE_CONFIG=1` restores
 the previous behaviour of sharing your own `CLAUDE.md`, settings, and skills,
 including on a worker already seeded the clean way; a `settings.json` you have
 edited is kept rather than replaced.
