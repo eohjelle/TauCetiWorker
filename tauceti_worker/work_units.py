@@ -102,6 +102,8 @@ from .config import (
 )
 from .constants import (
     AGENT_NAMES,
+    AUDIT_ATTEMPT_KEY,
+    AUDIT_ERROR_KEY,
     AUTO_STAGES,
     CLAIM_TTL_S,
     CONTEST_CLAIM_TTL,
@@ -232,6 +234,11 @@ def want(only: list[str], task: str, source=None) -> bool:
             return False
     if task == "security-audit":
         return task in only
+    if task == "audit":
+        from .config import audits_enabled
+
+        # Named explicitly, the survey says why it is off rather than finding nothing to do.
+        return task in only if only else audits_enabled()
     if task == "review" and ((not only) or task in only):
         from .github import signs_scoreboards
 
@@ -391,7 +398,7 @@ def _checkout_head_branch(co, p: PRInfo, head: str, branch: str) -> subprocess.C
         result = subprocess.run(step, cwd=co, capture_output=True, text=True, timeout=600)
         if result.returncode:
             return result
-    log(f"  #{p.number}: GitHub has no refs/pull/{p.number}/head; checked out its head branch instead")
+    log(f"  #{p.number}: refs/pull/{p.number}/head is missing or behind; checked out the head branch instead")
     return result
 
 
@@ -1298,10 +1305,11 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
     # A focused progress worker otherwise throws away the survey's useful suppression reason here
     # and the manager can only display the generic fallback below. Keep unrestricted auto mode quiet:
     # progress is commonly not due there and roadmap/review contention can legitimately fall through.
-    if opts.only and "progress" in opts.only and sv.progress.suppressed:
-        reason = sv.progress.suppressed[0].reason
-        if reason:
-            raise NoProgress(f"progress: {reason}")
+    for stage in ("progress", "audit"):
+        if opts.only and stage in opts.only and sv.kind(stage).suppressed:
+            reason = sv.kind(stage).suppressed[0].reason
+            if reason:
+                raise NoProgress(f"{stage}: {reason}")
     for stage in ("overlap-fix", "overlap-scan"):
         if stage in opts.only and sv.kind(stage).suppressed:
             raise NoProgress(f"{stage}: {sv.kind(stage).suppressed[0].reason}")
@@ -1692,7 +1700,7 @@ def _selected_pr_matches(stage: str, c: Candidate, live, *, explicit=False) -> b
 def _still_actionable(stage: str, w: Worker, sv: Survey, c: Candidate, *, explicit=False) -> bool | None:
     from tauceti_tools.forge import GITHUB, RepositoryRef
 
-    if not c.pr and stage in ("roadmap",):
+    if not c.pr and stage in ("roadmap", "audit"):
         return True  # no pull request to re-read or to authorize on any source
     source_repository = getattr(c, "source_repository", None)
     if source_repository is not None:
@@ -1941,9 +1949,11 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
         "bump": (f"bump-{pr}-{head}", f"bump-pr-{pr}"),
         "lint-repair": (f"lint-repair-{pr}-{head}", f"lint-repair-pr-{pr}"),
         "progress": (PROGRESS_ERROR_KEY,),
+        "audit": (AUDIT_ERROR_KEY,),
     }.get(stage, ())
     before = {key: w.counters.read(key) for key in keys}
-    admission_keys = (*keys, "progress-attempt-ts") if stage == "progress" else keys
+    attempt = {"progress": "progress-attempt-ts", "audit": AUDIT_ATTEMPT_KEY}.get(stage)
+    admission_keys = (*keys, attempt) if attempt else keys
     admission_before = {key: w.counters.read(key) for key in admission_keys}
     foreign_receipt = (
         w.cfg.state / f"rebase-foreign-launch-{pr}.json"
@@ -2217,7 +2227,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     if needs_codex_probe:
         # Resolve Sol/Luna before the banner and before opening the authoring checkout. The probe is
         # checkout-independent and the selected profile is then consumed exactly once by either backend.
-        opts.authoring_profile = resolve_codex_model_access(w.cfg, profile)
+        opts.authoring_profile = resolve_codex_model_access(w.cfg, profile, account=getattr(opts, "account", None))
         opts.codex_default_profile = profile
     if profile and profile.provider == "claude" and profile.fallback_models:
         opts.authoring_profile = resolve_claude_model_access(w.cfg, profile)
@@ -2244,6 +2254,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         "bump": do_bump,
         "lint-repair": do_lint_repair,
         "progress": do_progress,
+        "audit": do_audit,
         "roadmap": do_roadmap,
         "overlap-scan": do_overlap_scan,
         "overlap-fix": do_overlap_fix,
@@ -2257,6 +2268,8 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         what = roadmap_round_target(sv, c)
     elif stage == "progress":
         what = c.reason or "roadmap progress report"
+    elif stage == "audit":
+        what = c.reason or "section audit"
     else:
         what = c.reason or (c.head[:12] if c.head else "")
     if stage == "review":
@@ -2404,6 +2417,12 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
 
 
 # --- the work units (each runs on the host by default, or in bubble with --bubble) ---
+
+
+def do_audit(w, sv, c, opts, bubble):
+    from .audit_round import do_audit as run
+
+    return run(w, sv, c, opts, bubble)
 
 
 def do_overlap_scan(w, sv, c, opts, bubble):
@@ -3243,8 +3262,18 @@ def _do_fixlike(
         if (
             label in {"fix", "rebase", "fix-ci"} or label == "bump" and getattr(c, "bump_integration_failure", False)
         ) and (rev.returncode or checked != head):
-            log(f"  {label} #{pr}: checkout no longer matches the selected head — selecting other work")
-            return decline_repair()
+            from .worker_sources import current
+
+            # GitHub can leave refs/pull/<pr>/head at an earlier push for hours. Declining would then
+            # repeat every round, so ask the head branch itself before giving the repair up.
+            behind = current() is None and not rev.returncode
+            if not behind or _checkout_head_branch(co, p, head, unique[1] if unique else p.head_ref).returncode:
+                log(
+                    f"  {label} #{pr}: checkout {checked[:12]} no longer matches the selected head {head[:12]} "
+                    "— selecting other work"
+                )
+                return decline_repair()
+            checked = head
         if foreign:
             os.environ["TAUCETI_VERIFY_BASE"] = foreign
         os.environ["TAUCETI_PUSH_EXPECT"] = checked  # CAS against what we actually checked out
@@ -3779,21 +3808,23 @@ class _ProgressClaim:
             env = {**env, "CLAIM_DETAIL": report}
         return _claim_call([CLAIM_SH, *args], env=env, timeout=RENEW_TIMEOUT_S, text=text, cancel=self.stopping)
 
-    def acquire(self, key: str) -> int:
-        """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
-        that lapsed and is another worker's, or was that worker's and is released, is lost and dropped."""
+    def acquire(self, key: str, ttl: int | None = None) -> int:
+        """claim.sh's verdict, asked every time; the lease runs for `ttl` seconds (default CLAIM_TTL_S).
+        A lease in `held` is renewed, never taken anew: one that lapsed and is another worker's, or
+        was that worker's and is released, is lost and dropped."""
         if key == "progress" and key not in self.held and self.host_lock and not self.host_lock.take():
             return 1  # a sibling on this host is choosing
+        ttl = ttl or CLAIM_TTL_S
         # claim.sh's lease runs from the whole second (`date +%s`) it was asked in or later, and is
         # over from its last second on, for peers as here: count from the whole second asked in.
         asked = math.floor(time.time())
-        rc = self._run("renew" if key in self.held else "acquire", key, str(CLAIM_TTL_S)).returncode
+        rc = self._run("renew" if key in self.held else "acquire", key, str(ttl)).returncode
         if rc == 0:
             if key not in self.held:
                 self.held.append(key)
             elif time.time() >= self.until.get(key, math.inf):
                 self.lapsed = True  # renewed, but perhaps only after its term ran out
-            self.until[key] = asked + CLAIM_TTL_S
+            self.until[key] = asked + ttl
         elif rc == 1 and key in self.held:
             self.held.remove(key)
             self.until.pop(key, None)
@@ -4949,6 +4980,18 @@ class _SharedGitHubReads:
         with shared_github_environment():
             return self.gh.target_queue_landed(number, branch)
 
+    def target_queue_landing(self, number, branch):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.target_queue_landing(number, branch)
+
+    def pr_view(self, number, fields):
+        from .worker_sources import shared_github_environment
+
+        with shared_github_environment():
+            return self.gh.pr_view(number, fields)
+
 
 def _target_reads(source):
     from .worker_sources import current
@@ -5357,6 +5400,7 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
         raise Die(f"fetch {REVIEW} failed")
     bundle = stage_rubrics(refs / "review", refs / "rubrics")
     os.environ["TAUCETI_REQUIRE_TARGET_MARKER"] = "1"
+    os.environ["TAUCETI_ROADMAP_CHECKOUT"] = str(refs / "roadmap")
     roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
     roadmap_sha = roadmap_head(refs / "roadmap")
     core = core_rule(only, refs / "roadmap" / roadmap_dir_name)

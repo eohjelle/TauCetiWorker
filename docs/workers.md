@@ -369,7 +369,7 @@ other top-level key is an error, as is any unrecognized field inside a
 | `max_open_prs` | positive integer | `32` | Open-PR cutoff for roadmap authoring. CLI `--max-open-prs` and `TAUCETI_MAX_OPEN_PRS` also configure it. Science-account workers use `128`. |
 | `github_state_url` | string | public Tau Ceti mirror | Shared GitHub state service. Clients use its newest available data, with direct fallback on unavailable coverage or transport. See [service operations](../services/github-state/README.md). |
 | `github_state_token_file` | string | unset | Private client-token file for the service; installation credentials stay on the server. |
-| `only` | string list | `[]` | Work phases: `rebase`, `bump`, `progress`, `fix-ci`, `fix`, `review`, `roadmap`, `lint-repair`, `overlap-scan`, `overlap-fix`. Empty means the automatic cascade. Set `TAUCETI_OVERLAP_BATCH_COMMITS` through `env` to override the calibrated 160-commit scan batch. `TAUCETI_OVERLAP_RECLAIM_DAYS` (default 5) sets when overlap-fix reclaims an issue from a stalled contributor PR. |
+| `only` | string list | `[]` | Work phases: `rebase`, `bump`, `progress`, `audit`, `fix-ci`, `fix`, `review`, `roadmap`, `lint-repair`, `overlap-scan`, `overlap-fix`. Empty means the automatic cascade. Set `TAUCETI_OVERLAP_BATCH_COMMITS` through `env` to override the calibrated 160-commit scan batch. `TAUCETI_OVERLAP_RECLAIM_DAYS` (default 5) sets when overlap-fix reclaims an issue from a stalled contributor PR. |
 | `claude_billing` | string | `"subscription"` | `"api"` requires `agent = "claude"`; API mode bypasses subscription quota polling |
 | `budget` | bool | `false` | Admit API sessions through the shared local grant ledger; active sessions are never cut off by funding |
 | `anthropic_api_key_file` | string | unset | Private key-file path for API mode; otherwise use `ANTHROPIC_API_KEY`; never store a raw key in config |
@@ -383,6 +383,8 @@ other top-level key is an error, as is any unrecognized field inside a
 | `roadmap_targets_fallback` | bool | `false` | With `roadmap_targets`, a round the list offers nothing [authors open work](target-lists.md#open-work-when-the-list-offers-nothing) under `max_open_prs` |
 | `goal` | string | unset | Name of a [goal](target-lists.md#goals): roadmap rounds author from `goals/NAME-items.md` of the roadmap repository, as `--goal NAME`. Letters, digits, `_` and `-`. Blank means none, overriding a `TAUCETI_GOAL` the manager inherited; unset leaves both goal variables to the worker's environment. Exclusive with `roadmap_targets` |
 | `goal_only` | bool | `false` | `--goal-only`: a round with no eligible goal item authors nothing instead of drawing one of the goal's areas. Requires `goal`. Whenever `goal` is set, even blank, the worker is launched with `--goal-only` or `--no-goal-only`, so `TAUCETI_GOAL_ONLY` from the manager's environment does not apply |
+| `audits` | bool | `false` | `--audits`: run [audit rounds](audit-queue.md#audit-rounds), which assess goal sections and open assessment pull requests in the roadmap repository. Goals come from `TAUCETI_AUDIT_GOALS` (set it in `env`), every goal that is a work list when unset. Needs a GitHub login, also on a Forgejo-only worker |
+| `audits_per_day` | non-negative integer | unset | `--audits-per-day`: assessments this worker's account records in a day, which also paces its audit rounds over the day; `0` turns them off. Unset leaves `TAUCETI_AUDITS_PER_DAY` (default 30) to the worker's environment |
 | `roadmap_extra_identities` | string list | `[]` | Extra GitHub logins whose claimed intentions count as this worker's own |
 | `extra_roadmap_prompt` | string | unset | Operator guidance rendered into the roadmap prompt, steering target choice within the designated roadmap. Not blank, at most 4096 characters; other phases ignore it |
 | `respect_claims` | bool | `true` | Whether to avoid intentions others have claimed |
@@ -775,12 +777,19 @@ relinking to the between-rounds pass. Where no such pass will follow (it is turn
 round did not take the build-tree lock), the round relinks what its agent built itself
 (`TAUCETI_RELINK_BUDGET_S`, default 180 s). The full pass,
 which also sweeps the worker's private Lake store and deletes setup files, runs between rounds in a
-child of the worker's loop, on the `.lake` the round left (in place, or parked beside a removed per-round worktree). It
+child of the worker's loop, on the `.lake` the round left (in place, or parked beside a removed per-round worktree).
+A single round (`tauceti work` without `--loop`) starts the same child as its last act, detached
+from the terminal, and exits; the child writes to the worker's log and goes on using the disk until
+it is done, its time is up or the worker's next round stops it. In a container, or a systemd unit
+that stops what its main process leaves behind, it ends with the round. After three round ends in a
+row whose pass was stopped, killed or shared nothing, the next round end relinks before it exits; a
+pass that ran its time and shared some files counts as run, even if files are left. The child
 runs at `nice` 10 for at most `TAUCETI_BACKGROUND_RELINK_BUDGET_S` (default 900 s) and resumes from
 its cursor next time. It holds `<state>/build-tree.lock` while it works. The next round takes that
 lock before it prepares any checkout: it asks the pass to stop at its next file, and kills it after
 20 s. Retention takes the same lock before deleting the worker's caches.
-`TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass.
+`TAUCETI_BACKGROUND_RELINK=0` turns the between-rounds pass off, leaving only the round-end pass,
+which a single round then waits for before it exits.
 It runs only on Linux. A round marks its tree in use (`.lake/.tauceti-round-in-progress`) before
 its agent starts, and its round-end pass clears the mark once the agent's processes are gone. A
 round that is killed, or whose agent's cleanup is incomplete, leaves the mark: no between-rounds

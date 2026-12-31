@@ -35,7 +35,7 @@ from .agents import (
     BUBBLE_REPO,
     KIRO_BUBBLE_MIN_VERSION,
     BuildCacheWait,
-    _agy_keyring_token,
+    _agy_keyring_lookup,
     _agy_source_auth_dir,
     _read_agy_oauth_token,
     _resolve_agy_bubble_binary,
@@ -71,6 +71,7 @@ from .config import (
     NoProgress,
     ProgressPreparationUnavailable,
     acquire_slot,
+    audits_per_day,
     auto_assign_wid,
     extra_roadmap_prompt,
     goal,
@@ -95,6 +96,7 @@ from .constants import (
     AGENTS,
     ALLOWED_TASKS,
     CLAIMS,
+    CONFIGURED_TASKS,
     EX_ADMISSION_WAIT,
     EX_AUTH_WAIT,
     EX_CLAIM_COLLISION,
@@ -179,6 +181,7 @@ the cascade (priority order; a round does the first that applies):
   lint-repair  fix what TauCeti's daily full lint found on main, on its red lint-repair PR
   progress  write a roadmap's STATUS.md / PROGRESS.md report (globally paced at 8h, or per
             roadmap with --progress-strategy threshold)
+  audit     assess one goal section and open the assessment PR (only with --audits)
   fix-ci    fix red CI on one of our PRs
   fix       address review feedback on one of our PRs
   review    review an open PR (runs the tauceti-review engine)
@@ -223,6 +226,8 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_ROADMAP_TARGETS        operator target list for roadmap rounds; default for --roadmap-targets
   TAUCETI_ROADMAP_TARGETS_FALLBACK=1   same as --roadmap-targets-fallback
   TAUCETI_GOAL / TAUCETI_GOAL_ONLY   defaults for --goal and --goal-only
+  TAUCETI_AUDITS / TAUCETI_AUDITS_PER_DAY   defaults for --audits and --audits-per-day
+  TAUCETI_AUDIT_GOALS    comma-separated goals audit rounds queue sections from (default: every goal)
   TAUCETI_ROADMAP_LISTS_REF      roadmap branch to read instead of the default branch (fresher generated lists)
   TAUCETI_PR             comma-separated PR numbers; default for --pr
   TAUCETI_QUOTA_CMD      default for --quota-cmd
@@ -287,7 +292,7 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         default=[],
         metavar="TASKS",
         help="restrict the round to these work units, a comma list of: "
-        + ", ".join((*ALLOWED_TASKS, *EXPLICIT_TASKS))
+        + ", ".join((*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS))
         + " (default: walk the whole cascade)",
     )
     p.add_argument(
@@ -525,6 +530,20 @@ def add_work_flags(p: argparse.ArgumentParser) -> None:
         "commands keep working, and overrides $TAUCETI_FULL_QUALITY=0 or an earlier --not-full-quality",
     )
     p.add_argument(
+        "--audits",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="run audit rounds: assess goal sections and open assessment PRs (docs/audit-queue.md#audit-rounds; "
+        "or $TAUCETI_AUDITS=1)",
+    )
+    p.add_argument(
+        "--audits-per-day",
+        type=int,
+        default=None,
+        metavar="N",
+        help="assessments this account records in a day; 0 turns audits off (env TAUCETI_AUDITS_PER_DAY; default 30)",
+    )
+    p.add_argument(
         "--extra-roadmap-prompt",
         dest="extra_roadmap_prompt",
         default=None,
@@ -675,9 +694,9 @@ def parse_only(values: list[str], flag: str = "--only") -> list[str]:
         for tok in v.replace(" ", "").split(","):
             if not tok:
                 continue
-            if tok not in (*ALLOWED_TASKS, *EXPLICIT_TASKS):
+            if tok not in (*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS):
                 raise SystemExit(
-                    f"unknown {flag} task '{tok}' (valid: {', '.join(ALLOWED_TASKS)})"
+                    f"unknown {flag} task '{tok}' (valid: {', '.join((*ALLOWED_TASKS, *CONFIGURED_TASKS))})"
                 )  # exit 1; argparse uses 2
             tasks.append(tok)
     return tasks
@@ -694,7 +713,7 @@ def resolve_tasks(only_vals: list[str], skip_vals: list[str]) -> list[str]:
     if not skip:
         return only
     allowed = set(only) if only else set(ALLOWED_TASKS)
-    tasks = [t for t in (*ALLOWED_TASKS, *EXPLICIT_TASKS) if t in allowed and t not in skip]
+    tasks = [t for t in (*ALLOWED_TASKS, *CONFIGURED_TASKS, *EXPLICIT_TASKS) if t in allowed and t not in skip]
     if not tasks:
         raise SystemExit("--only/--skip leave no work units enabled")
     return tasks
@@ -1739,6 +1758,11 @@ def cmd_work(args, *, only: list[str], agent: str, one_round: bool, prs: tuple[i
     if getattr(args, "self_tested", None) is not None:
         os.environ["TAUCETI_SELF_TESTED"] = "1" if args.self_tested else "0"
     apply_full_quality(args)
+    if getattr(args, "audits", None) is not None:
+        os.environ["TAUCETI_AUDITS"] = "1" if args.audits else "0"
+    if getattr(args, "audits_per_day", None) is not None:
+        os.environ["TAUCETI_AUDITS_PER_DAY"] = str(args.audits_per_day)
+    audits_per_day()
     # --extra-roadmap-prompt likewise: validated here, at the boundary, then read live by do_roadmap via
     # extra_roadmap_prompt() so loop children see it without a flag of their own.
     if getattr(args, "extra_roadmap_prompt", None) is not None:
@@ -2165,7 +2189,7 @@ def cmd_host_doctor(args) -> int:
             note += f", id {acct.account_id}"
         rows.append(("codex account", acct.describes_an_account and not acct.conflict, note))
     claude_creds = claude_dir(cfg.home) / ".credentials.json"
-    if _safe_exists(claude_creds) or sys.platform != "darwin":
+    if _safe_exists(claude_creds) or sys.platform != "darwin" or claude_usage_credentials() is not None:
         rows.append(("claude creds", _safe_exists(claude_creds), str(claude_creds)))
     else:
         # macOS keeps Claude creds in the login Keychain, not a file; the pacer reads them there.
@@ -2192,12 +2216,12 @@ def cmd_host_doctor(args) -> int:
     agy_state = agy_dir / "jetski_state.pbtxt"
     agy_token_ok = _safe_exists(agy_token)
     agy_state_ok = _safe_exists(agy_state)
-    agy_keyring_ok = False if agy_token_ok else (_agy_keyring_token() is not None)
-    agy_auth_ok = agy_token_ok or agy_keyring_ok or agy_state_ok
+    agy_keyring = None if agy_token_ok else _agy_keyring_lookup(agy_dir.parent)
+    agy_auth_ok = agy_token_ok or agy_keyring is not None or agy_state_ok
     agy_note = (
         str(agy_token)
         if agy_token_ok
-        else ("OS keyring (service=gemini, username=antigravity)" if agy_keyring_ok else str(agy_state))
+        else (f"OS keyring (service=gemini, username={agy_keyring[0]})" if agy_keyring else str(agy_state))
     )
     rows.append(("agy auth", agy_auth_ok, agy_note))
     kiro_db = kiro_data_dir(cfg.home) / "data.sqlite3"

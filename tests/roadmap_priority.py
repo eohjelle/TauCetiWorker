@@ -148,7 +148,7 @@ with patch.dict(os.environ):
         check(
             "child inherits priority and cap",
             child,
-            "rebase,bump,lint-repair,progress,fix-ci,fix,roadmap,review,overlap-fix,overlap-scan 6",
+            "rebase,bump,lint-repair,progress,audit,fix-ci,fix,roadmap,review,overlap-fix,overlap-scan 6",
         )
         raise KeyboardInterrupt
 
